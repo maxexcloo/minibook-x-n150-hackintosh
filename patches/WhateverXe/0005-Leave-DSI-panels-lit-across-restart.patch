@@ -1,7 +1,7 @@
 From 5a6afb314f47857ba94072543cfa595d12d1953b Mon Sep 17 00:00:00 2001
 From: Max Schaefer
 Date: Tue, 22 Dec 2026 16:56:48 +1100
-Subject: [PATCH 5/5] Leave DSI panels lit across restart
+Subject: [PATCH 5/6] Leave DSI panels lit across restart
 
 ---
  WhateverXe/kern_dsi_adapter_lifecycle.inc | 5 ++++-

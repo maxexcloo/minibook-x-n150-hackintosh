@@ -1,7 +1,7 @@
 From ae14f702b1b11e8203c1348bf1b23d4cf3bb46d1 Mon Sep 17 00:00:00 2001
 From: Max Schaefer
 Date: Tue, 22 Dec 2026 16:21:12 +1100
-Subject: [PATCH 4/5] Retry the workloop gate when resuming a DSI panel
+Subject: [PATCH 4/6] Retry the workloop gate when resuming a DSI panel
 
 resumeDSIPath tried the controller workloop gate once. Wake work often holds it briefly, so the resume returned NotReady; IOFramebuffer never retries 'pwrs' 2 and WindowServer blocked until the userspace watchdog panicked. Use the bounded Display13Wake::acquireGate retry from #252.
 ---

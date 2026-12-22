@@ -25,6 +25,7 @@ running macOS Tahoe 26.7.3 with SMBIOS `MacBookPro16,2`.
 2. Copy `EFI` to the internal EFI partition; `LauncherOption` `Full` registers
    OpenCore as the first firmware boot entry. For a USB stick, set it to
    `Disabled` and boot with F7.
+   The boot picker is hidden; hold Option or Esc at power-on to show it.
 3. Install the [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics)
    package once macOS boots.
 4. Optional, for a smoother interface on this GPU:
@@ -49,8 +50,8 @@ The custom kexts are built from these patches:
 - `patches/WhateverXe`: WhateverXe 0.9.0 with the Rotation menu for DSI panels,
   `xelp-dsi-refresh`, the Display13 wake-gate fix from
   [#252](https://github.com/b00t0x/WhateverXe/issues/252), a retried gate on DSI
-  resume, and the panel left lit across restart (powering it off garbles the
-  next boot, as in Linux commit `18846627ef12`). Source:
+  resume, and the panel left lit across restart (firmware re-powering a parked
+  panel garbles the next boot). Source:
   https://github.com/maxexcloo/WhateverXe/tree/local-n150
 - `patches/VoodooI2CGoodix`: VoodooI2CGoodix on Tahoe without IOGraphics, with a
   polling fallback when no interrupt is available.

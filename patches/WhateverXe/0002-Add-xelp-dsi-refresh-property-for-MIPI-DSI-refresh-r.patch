@@ -1,7 +1,7 @@
 From 170e606860e9a63e74d87050d4ddebdf21cf3bfd Mon Sep 17 00:00:00 2001
 From: Max Schaefer
 Date: Tue, 22 Dec 2026 11:59:52 +1100
-Subject: [PATCH 2/5] Add xelp-dsi-refresh property for MIPI DSI refresh rates
+Subject: [PATCH 2/6] Add xelp-dsi-refresh property for MIPI DSI refresh rates
 
 Retime any DSI panel to a requested 40-120 Hz using its firmware blanking, and document -wex-dsi-adopt and the MiniBook X N150.
 ---

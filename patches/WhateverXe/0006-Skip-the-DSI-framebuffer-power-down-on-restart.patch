@@ -1,0 +1,95 @@
+From fb98af8b3c0bf639e2083748023d7ecc29556521 Mon Sep 17 00:00:00 2001
+From: Max Schaefer
+Date: Tue, 22 Dec 2026 17:18:59 +1100
+Subject: [PATCH 6/6] Skip the DSI framebuffer power-down on restart
+
+---
+ WhateverXe/kern_display13_framebuffer_power.inc | 2 +-
+ WhateverXe/kern_dsi_adapter_lifecycle.inc       | 7 ++++---
+ WhateverXe/kern_xe.hpp                          | 1 +
+ tests/display13_power_dispatch.py               | 2 +-
+ tests/dsi_update_dispatch.py                    | 5 +++--
+ 5 files changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/WhateverXe/kern_display13_framebuffer_power.inc b/WhateverXe/kern_display13_framebuffer_power.inc
+index 51964a5..5c88596 100644
+--- a/WhateverXe/kern_display13_framebuffer_power.inc
++++ b/WhateverXe/kern_display13_framebuffer_power.inc
+@@ -29,7 +29,7 @@ uint32_t XE::wrapDisplay13SetPowerState(IOService *fb,uint32_t state) {
+             if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return kIOReturnNotReady;
+             DSIModeScope scope(fb);if(!scope.lock)return kIOReturnNotReady;
+             if(dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))) {
+-                if(callbackXE->dsiPowerTest && state<=2 && dsiModeTarget(fb)) {
++                if(callbackXE->dsiPowerTest && !callbackXE->dsiRestarting && state<=2 && dsiModeTarget(fb)) {
+                     auto controller=Display13FBMemory::field<IOService *>(fb,0x1D0);
+                     auto path=Display13FBMemory::singlePath<OSObject *>(fb);
+                     auto &power=callbackXE->dsiRuntimePower;
+diff --git a/WhateverXe/kern_dsi_adapter_lifecycle.inc b/WhateverXe/kern_dsi_adapter_lifecycle.inc
+index 3773b63..33c88f0 100644
+--- a/WhateverXe/kern_dsi_adapter_lifecycle.inc
++++ b/WhateverXe/kern_dsi_adapter_lifecycle.inc
+@@ -125,9 +125,10 @@ uint32_t XE::wrapDSISetAttribute(IOService *fb,uint32_t attribute,uintptr_t valu
+                 }
+                 // IOGraphics sends spwr before restart or power-off. Park the adopted
+                 // panel through its own power path while display resources are live.
+-                // Not on restart: firmware then re-runs INIT_OTP/DISPLAY_ON before
+-                // enabling the transcoder, which garbles some panels (MiniBook X N150;
+-                // Linux 18846627ef12).
++                // On restart leave it lit, including the later framebuffer power-down:
++                // firmware re-powering a just-parked panel garbles it (MiniBook X N150).
++                if(attribute==kIOSystemPowerAttribute && value==kIOMessageSystemWillRestart)
++                    callbackXE->dsiRestarting=true;
+                 if(attribute==kIOSystemPowerAttribute && callbackXE->dsiPowerTest && dsiModeTarget(fb) &&
+                    value==kIOMessageSystemWillPowerOff) {
+                     IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
+diff --git a/WhateverXe/kern_xe.hpp b/WhateverXe/kern_xe.hpp
+index c512086..75c8be8 100644
+--- a/WhateverXe/kern_xe.hpp
++++ b/WhateverXe/kern_xe.hpp
+@@ -331,6 +331,7 @@ private:
+     bool dsiHostTest {};
+     bool dsiStopTest {};
+     bool dsiPowerTest {};
++    bool dsiRestarting {};
+     XELP::DSI::SystemSleepImage dsiSleepImage;
+     struct {
+         bool sleeping {},failed {};uint32_t cycles {};
+diff --git a/tests/display13_power_dispatch.py b/tests/display13_power_dispatch.py
+index 07ddb8f..0950833 100644
+--- a/tests/display13_power_dispatch.py
++++ b/tests/display13_power_dispatch.py
+@@ -49,7 +49,7 @@ struct XE {
+  bool display13FBLifecycleHooksReady=true,display13FBABIReady=true,display13PagingLayoutKnown=true;
+  struct {bool dsi=false;}adlnOutputWiring;
+  struct {bool sleeping=false,failed=false;}dsiRuntimePower;
+- bool dsiSystemWakeNotify=false,dsiPowerOffNotified=false,dsiPowerTest=false,dsiStopTest=false;
++ bool dsiSystemWakeNotify=false,dsiPowerOffNotified=false,dsiPowerTest=false,dsiStopTest=false,dsiRestarting=false;
+  bool dsiStopAttempted=false,dsiMemoryReleased=false,dsiDDIReleased=false,dsiNativeWriterHooksReady=false;
+  uint32_t dsiPowerCallbackBusy=0,dsiWakeIncomplete=0,dsiPowerOffEvents=0,dsiPowerOnEvents=0;
+  struct {bool complete(){return false;}}dsiClockStop;struct {bool complete=false;}dsiPanelStop;
+diff --git a/tests/dsi_update_dispatch.py b/tests/dsi_update_dispatch.py
+index 5dab9ff..86f2e59 100644
+--- a/tests/dsi_update_dispatch.py
++++ b/tests/dsi_update_dispatch.py
+@@ -92,7 +92,7 @@ struct XE {
+  uint32_t displayWakeEventPhase[3]{};
+  bool restoreDisplay13Ports(IOService *ctl){assert(!fbLock.depth && !owner && ctl==adlnTopologyController);return true;}
+  bool finishDisplay13SystemWake(IOService*,bool=false);
+- bool dsiPowerTest=false;struct {bool sleeping=false,failed=false;}dsiRuntimePower;unsigned wakeCalls=0;bool wakeOK=false;
++ bool dsiPowerTest=false,dsiRestarting=false;struct {bool sleeping=false,failed=false;}dsiRuntimePower;unsigned wakeCalls=0;bool wakeOK=false;
+  bool dsiStopTest=false,dsiMemoryReleased=false,dsiDDIReleased=false,stopOK=false;unsigned stopCalls=0;
+  struct {bool done=false;bool complete(){return done;}}dsiClockStop;
+  struct {bool complete=false;}dsiPanelStop;
+@@ -259,7 +259,8 @@ int main(){
+  // Restart leaves the panel lit for firmware; only power-off parks it.
+  {Case c;put(&c.fb,0x4284,2U);xe.dsiPowerTest=true;xe.stopOK=true;
+   assert(XE::wrapDSISetAttribute(&c.fb,kIOSystemPowerAttribute,kIOMessageSystemWillRestart)==kIOReturnUnsupported);
+-  assert(!xe.stopCalls && Display13FBMemory::field<uint32_t>(&c.fb,0x4284)==2);xe.dsiPowerTest=false;xe.stopOK=false;
++  assert(!xe.stopCalls && Display13FBMemory::field<uint32_t>(&c.fb,0x4284)==2 && xe.dsiRestarting);
++  xe.dsiPowerTest=false;xe.stopOK=false;xe.dsiRestarting=false;
+  }
+  for(auto message:{kIOMessageSystemWillPowerOff}){Case c;put(&c.fb,0x4284,2U);
+   auto notify=[&]{return XE::wrapDSISetAttribute(&c.fb,kIOSystemPowerAttribute,message);};
+-- 
+2.54.0 (Apple Git-157)
+
