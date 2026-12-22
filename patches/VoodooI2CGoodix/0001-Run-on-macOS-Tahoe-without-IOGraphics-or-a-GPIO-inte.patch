@@ -1,0 +1,237 @@
+From ce7eb9669205e9845c062332a1399dbd5c3ce7f0 Mon Sep 17 00:00:00 2001
+From: Max Schaefer
+Date: Tue, 22 Dec 2026 15:22:22 +1100
+Subject: [PATCH] Run on macOS Tahoe without IOGraphics or a GPIO interrupt
+
+- Find the framebuffer by registry lookup instead of linking IOGraphicsFamily, which OpenCore-injected kexts cannot link on Tahoe.
+- Use IOKit/hid headers from MacKernelSDK.
+- Fall back to 10 ms polling when no interrupt source is available (VoodooI2C -vi2c-force-polling).
+- Reserve space after the IOHIDEventService base so its larger macOS 26 layout cannot overwrite driver fields.
+---
+ .../VoodooI2CGoodixEventDriver.cpp            | 32 ++++++----------
+ .../VoodooI2CGoodixEventDriver.hpp            | 15 +++++---
+ .../VoodooI2CGoodixTouchDriver.cpp            | 37 +++++++++++++++----
+ .../VoodooI2CGoodixTouchDriver.hpp            |  3 ++
+ 4 files changed, 54 insertions(+), 33 deletions(-)
+
+diff --git a/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.cpp b/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.cpp
+index 48d10fa..ec6f8e1 100644
+--- a/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.cpp
++++ b/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.cpp
+@@ -353,7 +353,8 @@ void VoodooI2CGoodixEventDriver::reportTouches(struct Touch touches[], int numTo
+ 
+     if (activeFramebuffer) {
+         OSNumber* number = OSDynamicCast(OSNumber, activeFramebuffer->getProperty(kIOFBTransformKey));
+-        currentRotation = number->unsigned8BitValue() / 0x10;
++        if (number)
++            currentRotation = number->unsigned8BitValue() / 0x10;
+     }
+ 
+     if (numTouches == 1) {
+@@ -549,33 +550,22 @@ bool VoodooI2CGoodixEventDriver::start(IOService* provider) {
+     return true;
+ }
+ 
+-IOFramebuffer* VoodooI2CGoodixEventDriver::getFramebuffer() {
+-    IORegistryEntry* display = NULL;
+-    IOFramebuffer* framebuffer = NULL;
+-
+-    OSDictionary *match = serviceMatching("IODisplay");
+-    OSIterator *iterator = getMatchingServices(match);
+-
++IORegistryEntry* VoodooI2CGoodixEventDriver::getFramebuffer() {
++    // First framebuffer publishing a transform: the built-in panel.
++    IORegistryEntry* framebuffer = NULL;
++    OSDictionary *match = serviceMatching("IOFramebuffer");
++    OSIterator *iterator = match ? getMatchingServices(match) : NULL;
+     if (iterator) {
+-        display = OSDynamicCast(IORegistryEntry, iterator->getNextObject());
+-
+-        if (display) {
+-            IOLog("%s::Got active display\n", getName());
+-
+-            IORegistryEntry *entry = display->getParentEntry(gIOServicePlane)->getParentEntry(gIOServicePlane);
+-            if (entry)
+-                framebuffer = reinterpret_cast<IOFramebuffer*>(entry->metaCast("IOFramebuffer"));
+-
+-            if (framebuffer) {
++        while (IORegistryEntry* entry = OSDynamicCast(IORegistryEntry, iterator->getNextObject())) {
++            if (OSDynamicCast(OSNumber, entry->getProperty(kIOFBTransformKey))) {
++                framebuffer = entry;
+                 IOLog("%s::Got active framebuffer\n", getName());
++                break;
+             }
+         }
+-
+         OSSafeReleaseNULL(iterator);
+     }
+-
+     OSSafeReleaseNULL(match);
+-
+     return framebuffer;
+ }
+ 
+diff --git a/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.hpp b/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.hpp
+index 2908bb1..02577e8 100644
+--- a/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.hpp
++++ b/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.hpp
+@@ -21,11 +21,13 @@
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+ 
+-#include <IOKit/hidevent/IOHIDEventService.h>
++#include <IOKit/hid/IOHIDEventService.h>
+ #include <IOKit/hidsystem/IOHIDTypes.h>
+ 
+-#include <IOKit/graphics/IOFramebuffer.h>
+-#include <IOKit/graphics/IODisplay.h>
++// IOGraphicsFamily is not linkable from OpenCore-injected kexts on macOS 26; use registry lookups only.
++#ifndef kIOFBTransformKey
++#define kIOFBTransformKey "IOFBTransform"
++#endif
+ 
+ #include "../../../Multitouch Support/VoodooI2CDigitiserStylus.hpp"
+ #include "../../../Multitouch Support/VoodooI2CMultitouchInterface.hpp"
+@@ -64,6 +66,9 @@ struct Touch {
+ class EXPORT VoodooI2CGoodixEventDriver : public IOHIDEventService {
+   OSDeclareDefaultStructors(VoodooI2CGoodixEventDriver);
+ 
++    // macOS 26 IOHIDEventService is larger than the SDK header; keep our ivars clear of its tail.
++    UInt8 reservedBaseGrowth[0x200];
++
+  public:
+     /* Called during the start routine to set up the HID Event Driver
+      * @provider The <IOHIDInterface> object which we have matched against.
+@@ -176,7 +181,7 @@ class EXPORT VoodooI2CGoodixEventDriver : public IOHIDEventService {
+ 
+     /* Get the active framebuffer
+      */
+-    IOFramebuffer* getFramebuffer();
++    IORegistryEntry* getFramebuffer();
+ 
+     /* Rotate coordinates to match current framebuffer's rotation
+      *
+@@ -212,7 +217,7 @@ private:
+     IOWorkLoop *work_loop;
+     IOTimerEventSource *liftTimerSource;
+     IOTimerEventSource *clickTimerSource;
+-    IOFramebuffer* activeFramebuffer = NULL;
++    IORegistryEntry* activeFramebuffer = NULL;
+ 
+     UInt8 currentRotation;
+ 
+diff --git a/VoodooI2CGoodix/VoodooI2CGoodixTouchDriver.cpp b/VoodooI2CGoodix/VoodooI2CGoodixTouchDriver.cpp
+index 3a292fb..e6bce44 100644
+--- a/VoodooI2CGoodix/VoodooI2CGoodixTouchDriver.cpp
++++ b/VoodooI2CGoodix/VoodooI2CGoodixTouchDriver.cpp
+@@ -172,8 +172,13 @@ bool VoodooI2CGoodixTouchDriver::start(IOService* provider) {
+     // set interrupts AFTER device is initialised
+     interrupt_source = IOInterruptEventSource::interruptEventSource(this, OSMemberFunctionCast(IOInterruptEventAction, this, &VoodooI2CGoodixTouchDriver::interrupt_occurred), api, 0);
+     if (!interrupt_source) {
+-        IOLog("%s::Could not get interrupt event source\n", getName());
+-        goto start_exit;
++        // No APIC/GPIO interrupt (e.g. -vi2c-force-polling): poll like VoodooI2CHID does.
++        IOLog("%s::Could not get interrupt event source, using polling\n", getName());
++        poll_timer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &VoodooI2CGoodixTouchDriver::poll_timer_fired));
++        if (!poll_timer) {
++            IOLog("%s::Could not get timer event source\n", getName());
++            goto start_exit;
++        }
+     }
+ 
+     if (!init_device()) {
+@@ -183,8 +188,13 @@ bool VoodooI2CGoodixTouchDriver::start(IOService* provider) {
+     else {
+         IOLog("%s::Device initialized\n", getName());
+     }
+-    workLoop->addEventSource(interrupt_source);
+-    interrupt_source->enable();
++    if (interrupt_source) {
++        workLoop->addEventSource(interrupt_source);
++        interrupt_source->enable();
++    } else {
++        workLoop->addEventSource(poll_timer);
++        poll_timer->setTimeoutMS(10);
++    }
+     PMinit();
+     api->joinPMtree(this);
+     registerPowerDriver(this, VoodooI2CIOPMPowerStates, kVoodooI2CIOPMNumberPowerStates);
+@@ -227,13 +237,15 @@ void VoodooI2CGoodixTouchDriver::interrupt_occurred(OSObject* owner, IOInterrupt
+     if (read_in_progress || !awake) {
+         return;
+     }
+-    interrupt_source->disable();
++    if (interrupt_source)
++        interrupt_source->disable();
+     read_in_progress = true;
+     thread_t new_thread;
+     kern_return_t ret = kernel_thread_start(OSMemberFunctionCast(thread_continue_t, this, &VoodooI2CGoodixTouchDriver::handle_input_threaded), this, &new_thread);
+     if (ret != KERN_SUCCESS) {
+         read_in_progress = false;
+-        interrupt_source->enable();
++        if (interrupt_source)
++            interrupt_source->enable();
+         IOLog("%s::Thread error while attemping to get input report: %d\n", getName(), ret);
+     }
+     else {
+@@ -248,10 +260,16 @@ void VoodooI2CGoodixTouchDriver::handle_input_threaded() {
+     }
+     command_gate->attemptAction(OSMemberFunctionCast(IOCommandGate::Action, this, &VoodooI2CGoodixTouchDriver::goodix_process_events));
+     goodix_end_cmd();
+-    interrupt_source->enable();
++    if (interrupt_source)
++        interrupt_source->enable();
+     read_in_progress = false;
+ }
+ 
++void VoodooI2CGoodixTouchDriver::poll_timer_fired(OSObject* owner, IOTimerEventSource* timer) {
++    interrupt_occurred(owner, NULL, 0);
++    timer->setTimeoutMS(10);
++}
++
+ IOReturn VoodooI2CGoodixTouchDriver::goodix_end_cmd() {
+     IOReturn retVal = goodix_write_reg(GOODIX_READ_COOR_ADDR, 0);
+     if (retVal != kIOReturnSuccess) {
+@@ -415,6 +433,11 @@ void VoodooI2CGoodixTouchDriver::release_resources() {
+         command_gate->release();
+         command_gate = NULL;
+     }
++    if (poll_timer) {
++        poll_timer->cancelTimeout();
++        workLoop->removeEventSource(poll_timer);
++        OSSafeReleaseNULL(poll_timer);
++    }
+     if (interrupt_source) {
+         interrupt_source->disable();
+         workLoop->removeEventSource(interrupt_source);
+diff --git a/VoodooI2CGoodix/VoodooI2CGoodixTouchDriver.hpp b/VoodooI2CGoodix/VoodooI2CGoodixTouchDriver.hpp
+index 031df44..fdbfdba 100644
+--- a/VoodooI2CGoodix/VoodooI2CGoodixTouchDriver.hpp
++++ b/VoodooI2CGoodix/VoodooI2CGoodixTouchDriver.hpp
+@@ -11,6 +11,7 @@
+ 
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
++#include <IOKit/IOTimerEventSource.h>
+ #include "../../../VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.hpp"
+ #include "../../../Multitouch Support/VoodooI2CMultitouchInterface.hpp"
+ #include "../../../Multitouch Support/MultitouchHelpers.hpp"
+@@ -63,6 +64,7 @@ private:
+ 
+     IOCommandGate* command_gate;
+     IOInterruptEventSource* interrupt_source;
++    IOTimerEventSource* poll_timer = NULL;
+     IOWorkLoop* workLoop;
+     VoodooI2CGoodixEventDriver* event_driver;
+ 
+@@ -115,6 +117,7 @@ private:
+      * calls parse_goodix_report via the command gate for synchronisation
+      */
+     void handle_input_threaded();
++    void poll_timer_fired(OSObject* owner, IOTimerEventSource* timer);
+ 
+     /* Process incoming events. Called when the IRQ is triggered.
+      * Read the current device state, and push the input events to the user space.
+-- 
+2.54.0 (Apple Git-157)
+

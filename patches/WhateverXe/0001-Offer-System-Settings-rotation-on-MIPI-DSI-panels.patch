@@ -1,0 +1,59 @@
+From 8c542274d56c7cb26ee4c9f75c175ef7ef7f7c77 Mon Sep 17 00:00:00 2001
+From: Max Schaefer
+Date: Tue, 22 Dec 2026 11:59:51 +1100
+Subject: [PATCH 1/3] Offer System Settings rotation on MIPI DSI panels
+
+Set the IOFBProbeOptions transform bit when the DSI adapter advertises its presentation support, so System Settings shows the Rotation menu and the chosen orientation persists without a helper.
+---
+ WhateverXe/kern_dsi_adapter_state.inc | 4 ++++
+ tests/dsi_apple_adapter.py            | 5 ++++-
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/WhateverXe/kern_dsi_adapter_state.inc b/WhateverXe/kern_dsi_adapter_state.inc
+index 5c6667b..15882d7 100644
+--- a/WhateverXe/kern_dsi_adapter_state.inc
++++ b/WhateverXe/kern_dsi_adapter_state.inc
+@@ -71,6 +71,10 @@ static const XELP::DSI::AppleAdapter::Timing *dsiPresentation(uint32_t mode) {
+ // The DSI adapter now accepts actual OS quarter-turn timings and allocates
+ // their scaled GPU source. Expose that support when CoreDisplay builds modes.
+ static void dsiAdvertisePresentation(IOService *fb) {
++    // Let System Settings offer Rotation; IOFramebuffer handles kIOFBSetTransform requests.
++    auto probe=OSDynamicCast(OSNumber,fb->getProperty("IOFBProbeOptions"));
++    const uint32_t options=probe?probe->unsigned32BitValue():0;
++    if(!(options&0x400))fb->setProperty("IOFBProbeOptions",options|0x400,32);
+     auto data=OSDynamicCast(OSData,fb->getProperty("IOFBScalerInfo"));
+     if(!data || data->getLength()!=48)return;
+     uint32_t scaler[12];memcpy(scaler,data->getBytesNoCopy(),sizeof(scaler));
+diff --git a/tests/dsi_apple_adapter.py b/tests/dsi_apple_adapter.py
+index e65f997..52be839 100644
+--- a/tests/dsi_apple_adapter.py
++++ b/tests/dsi_apple_adapter.py
+@@ -42,7 +42,7 @@ struct OSObject {
+  void retain(){assert(refs);++refs;}void release(){assert(refs);if(!--refs)delete this;}
+  Meta *getMetaClass(){return &meta;}
+ };
+-struct OSNumber:OSObject {uint64_t value=0;uint64_t unsigned64BitValue(){return value;}};
++struct OSNumber:OSObject {uint64_t value=0;uint64_t unsigned64BitValue(){return value;}uint32_t unsigned32BitValue(){return uint32_t(value);}};
+ struct OSData:OSObject {
+  std::vector<uint8_t> bytes;
+  static OSData *withCapacity(unsigned n){if(!capacityOK)return nullptr;auto d=new OSData;d->bytes.reserve(n);return d;}
+@@ -63,6 +63,7 @@ struct IOService:OSObject {
+  bool setProperty(const char *k,OSObject *p){if(!publishOK)return false;p->retain();removeProperty(k);properties[k]=p;return true;}
+  void setProperty(const char *,bool){}
+  bool setProperty(const char *k,const void *p,unsigned n){auto d=OSData::withBytes(p,n);bool ok=setProperty(k,d);d->release();return ok;}
++ bool setProperty(const char *k,unsigned long long v,unsigned){auto n=new OSNumber;n->value=v;bool ok=setProperty(k,n);n->release();return ok;}
+  OSObject *getProperty(const char *k){auto i=properties.find(k);return i==properties.end()?nullptr:i->second;}
+  void removeProperty(const char *k){auto i=properties.find(k);if(i!=properties.end()){i->second->release();properties.erase(i);}}
+  ~IOService(){for(auto i:properties)i.second->release();}
+@@ -160,6 +161,8 @@ int main(){
+  assert(XE::wrapDSIDDC(peer,2,edid,&length,1,testPath)==9 && length==128 && nativeDDCCalls==1);
+  xe.adlnOutputWiring.dsi=0;assert(XE::wrapDSIDDC(fb,2,edid,&length,1,testPath)==9 && nativeDDCCalls==2);xe.adlnOutputWiring.dsi=1;
+  assert(!XE::wrapDSIGetOnlineInfo(fb,peer,&online,edid) && online==1 && !nativeOnlineCalls);
++ // System Settings offers Rotation only when the framebuffer advertises transform probing.
++ auto probe=OSDynamicCast(OSNumber,fb->getProperty("IOFBProbeOptions"));assert(probe && (probe->value&0x400));
+  assert(!memcmp(edid,expected,128));
+  assert(XE::wrapDSIGetOnlineInfo(fb,fb,&online,edid)==kIOReturnNotReady && !online);
+  assert(XE::wrapDSIGetOnlineInfo(fb,peer,nullptr,edid)==kIOReturnBadArgument);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,1368 @@
+From 491604d980374e8305365c05debf7b1dfab2e450 Mon Sep 17 00:00:00 2001
+From: mou7s
+Date: Sat, 5 Dec 2026 17:15:52 +0800
+Subject: [PATCH 3/3] Fix Display13 sleep/wake workLoop gate contention and
+ lock ordering
+
+Port and harden the Display13 sleep/wake gate retry and BAR0 settle fix
+from b00t0x/WhateverXe#252 (Inward-dev/WhateverXe commit c539a08):
+
+- Add WhateverXe/kern_display13_wake_gate.hpp with bounded non-blocking
+  IOWorkLoop::tryCloseGate() retries (5 x 100 us + up to 500 ms),
+  bounded BAR0 MMIO settle wait (up to 50 ms), PG0 fuse wait, and
+  WEXDisplay13WakeGate telemetry stats.
+- Update prepareDisplay13Wake, wrapAlderLakeNPowerRestore,
+  stopDisplay13Engine, and wrapAlderLakeNPowerOverride in kern_xe.cpp
+  to drop c.lock before acquiring c.workLoop (canonical workLoop ->
+  c.lock order), drop c.lock around BAR0 settle sleep, re-validate
+  controller/workLoop/map state after re-acquiring c.lock, release
+  barMap and publish WEXDisplay13WakeGate outside c.lock, and release
+  gateGuard on every exit path.
+- Add standalone C++ unit tests (tests/display13_wake_gate.cpp) and
+  production-wrapper lock-order/mutation tests (tests/display13_wake_gate.py),
+  register in tools/test.py, and document in tests/README.md.
+
+Credit: Inward-dev/WhateverXe (b00t0x/WhateverXe#252, c539a08).
+---
+ WhateverXe/kern_display13_wake_gate.hpp | 179 ++++++++
+ WhateverXe/kern_xe.cpp                  | 300 +++++++++++++-
+ tests/README.md                         |  14 +
+ tests/display13_wake_gate.cpp           | 172 ++++++++
+ tests/display13_wake_gate.py            | 519 ++++++++++++++++++++++++
+ tools/test.py                           |   2 +-
+ 6 files changed, 1165 insertions(+), 21 deletions(-)
+ create mode 100644 WhateverXe/kern_display13_wake_gate.hpp
+ create mode 100644 tests/display13_wake_gate.cpp
+ create mode 100644 tests/display13_wake_gate.py
+
+diff --git a/WhateverXe/kern_display13_wake_gate.hpp b/WhateverXe/kern_display13_wake_gate.hpp
+new file mode 100644
+index 0000000..cc5edbd
+--- /dev/null
++++ b/WhateverXe/kern_display13_wake_gate.hpp
+@@ -0,0 +1,179 @@
++// Deadlock-free bounded workLoop gate acquisition and wake settling helpers
++// for Display13 sleep/wake transitions (prepareDisplay13Wake /
++// wrapAlderLakeNPowerRestore / stopDisplay13Engine /
++// wrapAlderLakeNPowerOverride).
++//
++// Why this exists:
++//   IOFramebuffer::checkPowerWork discards the return code of
++//   setAttribute('pwrs', 2) and never retries. Returning kIOReturnNotReady
++//   from wrapDisplay13SetPowerState(fb, 2) leaves fb+0x199 bit 0x20
++//   (fPagingState) permanently clear, causing WindowServer to block
++//   unkillably in IOFramebuffer::_extEntry -> sleepGate(&fb->0x188) until
++//   the 120 s userspace watchdog kernel panic.
++//
++//   Because prepareDisplay13Wake runs on IOGraphicsSystem while concurrent
++//   controller wake work (hwRestoreState, hwEnableInterrupts, bklt, HPD)
++//   may hold controller->workLoop (c.workLoop) for 1-50 ms, a single-shot
++//   tryCloseGate() fails deterministically on any overlap. Meanwhile
++//   unbounded blocking closeGate() while holding c.lock or IOGraphicsSystem
++//   gate risks ABBA deadlock.
++//
++//   Dropping c.lock and acquiring c.workLoop with a bounded non-blocking
++//   retry loop preserves canonical lock order (c.workLoop -> c.lock),
++//   survives multi-ms contention, and bounds worst-case wait.
++#ifndef kern_display13_wake_gate_hpp
++#define kern_display13_wake_gate_hpp
++
++#include <stdint.h>
++
++namespace Display13Wake {
++
++constexpr unsigned DefaultFastSpins = 5;
++constexpr unsigned DefaultFastDelayUs = 100;
++constexpr unsigned DefaultMaxGateWaitMs = 500;
++constexpr unsigned DefaultMaxBarWaitMs = 50;
++constexpr unsigned DefaultPG0FastSpins = 5;
++constexpr unsigned DefaultPG0FastDelayUs = 100;
++constexpr unsigned DefaultPG0MaxWaitMs = 5;
++
++struct GateResult {
++    bool ok {};
++    bool acquired {};
++    bool inGate {};
++    uint32_t retries {};
++};
++
++struct WaitResult {
++    bool ok {};
++    uint32_t retries {};
++};
++
++struct Stats {
++    uint32_t version {1};
++    uint32_t wakeCalls {};
++    uint32_t gateRetriesTotal {};
++    uint32_t gateMaxRetries {};
++    uint32_t gateTimeouts {};
++    uint32_t barRetriesTotal {};
++    uint32_t barTimeouts {};
++    uint32_t pg0RetriesTotal {};
++    uint32_t pg0Timeouts {};
++    uint32_t restoreFailures {};
++    uint32_t lastFailureStage {};
++    uint32_t lastFailureStatus {};
++
++    void recordGate(const GateResult &r) {
++        ++wakeCalls;
++        gateRetriesTotal += r.retries;
++        if (r.retries > gateMaxRetries) gateMaxRetries = r.retries;
++        if (!r.ok) ++gateTimeouts;
++    }
++
++    void recordBar(const WaitResult &r) {
++        barRetriesTotal += r.retries;
++        if (!r.ok) ++barTimeouts;
++    }
++
++    void recordPG0(const WaitResult &r) {
++        pg0RetriesTotal += r.retries;
++        if (!r.ok) ++pg0Timeouts;
++    }
++
++    void recordRestoreFailure(uint32_t stage, uint32_t status) {
++        ++restoreFailures;
++        lastFailureStage = stage;
++        lastFailureStatus = status;
++    }
++};
++
++// Bounded non-blocking retry loop for IOWorkLoop gate acquisition.
++// Caller MUST NOT hold c.lock when invoking this function.
++template<class GateOps>
++inline GateResult acquireGate(GateOps &ops,
++                              unsigned fastSpins = DefaultFastSpins,
++                              unsigned fastDelayUs = DefaultFastDelayUs,
++                              unsigned maxSleepMs = DefaultMaxGateWaitMs) {
++    GateResult r {};
++    if (ops.inGate()) {
++        r.ok = true;
++        r.inGate = true;
++        return r;
++    }
++    const unsigned totalAttempts = fastSpins + maxSleepMs + 1;
++    for (unsigned attempt = 0; attempt < totalAttempts; ++attempt) {
++        if (ops.tryCloseGate()) {
++            r.ok = true;
++            r.acquired = true;
++            r.retries = attempt;
++            return r;
++        }
++        if (attempt < fastSpins) {
++            ops.delayUs(fastDelayUs);
++        } else if (attempt + 1 < totalAttempts) {
++            ops.sleepMs(1);
++        }
++    }
++    r.retries = totalAttempts;
++    return r;
++}
++
++// Bounded wait for BAR0 MMIO readback != 0xFFFFFFFF after PCI D3 -> D0 wake.
++// Caller MUST NOT hold c.lock when invoking this function.
++template<class IO>
++inline WaitResult waitBarReady(IO &io,
++                               uint32_t reg,
++                               uint32_t &outValue,
++                               unsigned maxSleepMs = DefaultMaxBarWaitMs) {
++    WaitResult r {};
++    outValue = io.read(reg);
++    if (outValue != UINT32_MAX) {
++        r.ok = true;
++        return r;
++    }
++    for (unsigned ms = 1; ms <= maxSleepMs; ++ms) {
++        io.sleepMs(1);
++        outValue = io.read(reg);
++        r.retries = ms;
++        if (outValue != UINT32_MAX) {
++            r.ok = true;
++            return r;
++        }
++    }
++    return r;
++}
++
++// Bounded post-DC9-exit wait for PG0 fuse distribution (SKL_FUSE_STATUS bit 27).
++template<class IO>
++inline WaitResult waitPG0Fuse(IO &io,
++                              uint32_t fuseReg,
++                              uint32_t pg0Mask,
++                              uint32_t &outFuses,
++                              unsigned fastSpins = DefaultPG0FastSpins,
++                              unsigned fastDelayUs = DefaultPG0FastDelayUs,
++                              unsigned maxSleepMs = DefaultPG0MaxWaitMs) {
++    WaitResult r {};
++    outFuses = io.read(fuseReg);
++    if (outFuses != UINT32_MAX && (outFuses & pg0Mask) == pg0Mask) {
++        r.ok = true;
++        return r;
++    }
++    const unsigned totalWaits = fastSpins + maxSleepMs;
++    for (unsigned step = 1; step <= totalWaits; ++step) {
++        if (step <= fastSpins) {
++            io.delayUs(fastDelayUs);
++        } else {
++            io.sleepMs(1);
++        }
++        outFuses = io.read(fuseReg);
++        r.retries = step;
++        if (outFuses != UINT32_MAX && (outFuses & pg0Mask) == pg0Mask) {
++            r.ok = true;
++            return r;
++        }
++    }
++    return r;
++}
++
++} // namespace Display13Wake
++
++#endif
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index 89122ec..8ff437e 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -94,6 +94,7 @@ void endTGLBootMode(void *path) {
+ #include "kern_tgl_panel_depth.hpp"
+ #include "kern_xelp_panel_power.hpp"
+ #include "kern_display13_panel.hpp"
++#include "kern_display13_wake_gate.hpp"
+ #include "kern_tgl_pcode_gate.hpp"
+ #include "kern_tgl_pcode_edram.hpp"
+ #include "kern_tgl_tc_cold.hpp"
+@@ -4899,6 +4900,7 @@ struct Display13FBPowerContext {
+     bool memoryFaulted {};
+     IOWorkLoop *workLoop {}; // Retained, qualified native IRQ source loop.
+     uint64_t powerContext[24] {1}; // Bounded CPU-only execution-context evidence.
++    Display13Wake::Stats wakeStats {};
+ };
+ static Display13FBPowerContext display13FBPower;
+ #include "kern_dsi_adapter_state.inc"
+@@ -11268,28 +11270,92 @@ void XE::wrapAlderLakeNEngineDisable(void *power) {
+     stopDisplay13Engine(power,false);
+ }
+ 
++struct Display13WakeGateOps {
++    IOWorkLoop *loop;
++    mach_vm_address_t inGateFn;
++    mach_vm_address_t tryCloseFn;
++    bool inGate() const { return reinterpret_cast<bool (*)(const IOWorkLoop *)>(inGateFn)(loop); }
++    bool tryCloseGate() const { return reinterpret_cast<bool (*)(IOWorkLoop *)>(tryCloseFn)(loop); }
++    void delayUs(unsigned us) const { IODelay(us); }
++    void sleepMs(unsigned ms) const { IOSleep(ms); }
++};
++
++struct Display13WakeGateGuard {
++    IOWorkLoop *loop {};
++    mach_vm_address_t openFn {};
++    bool acquired {};
++    void release() {
++        if(acquired && loop && openFn) {
++            reinterpret_cast<void (*)(IOWorkLoop *)>(openFn)(loop);
++            acquired=false;
++        }
++        if(loop) {
++            loop->release();
++            loop=nullptr;
++        }
++    }
++    ~Display13WakeGateGuard() { release(); }
++};
++
++static void display13WakeStatsSnapshotLocked(uint32_t (&rec)[12]) {
++    const auto &s=display13FBPower.wakeStats;
++    rec[0]=s.version;rec[1]=s.wakeCalls;rec[2]=s.gateRetriesTotal;rec[3]=s.gateMaxRetries;
++    rec[4]=s.gateTimeouts;rec[5]=s.barRetriesTotal;rec[6]=s.barTimeouts;rec[7]=s.pg0RetriesTotal;
++    rec[8]=s.pg0Timeouts;rec[9]=s.restoreFailures;rec[10]=s.lastFailureStage;rec[11]=s.lastFailureStatus;
++}
++
++static void display13WakeStatsPublish(uint32_t (&rec)[12]) {
++    IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13WakeGate",rec,sizeof(rec));
++}
++
+ void XE::stopDisplay13Engine(void *power,bool systemSuspend) {
+ 	auto &c=display13FBPower;if(!c.lock || power!=c.power || !c.controller)return;
+ 	uint64_t record[12] {},hotplug[16] {},irqRelease[12] {};Display13Power::Result released;Display13Clock::Change clock;
+-	IOWorkLoop *acquiredGate=nullptr;bool gateAttempted=false,gateReady=false;uint64_t gateEvidence[8] {};
++	Display13WakeGateGuard gateGuard {};bool gateAttempted=false,gateReady=false;uint64_t gateEvidence[8] {};
+ 	Display13DBUF::Status status=Display13DBUF::Status::Unavailable;IOLockLock(c.lock);
+     const bool dual=Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring);
+     auto ensureGate=[&]() {
+         if(!dual)return true;
+         if(gateAttempted)return gateReady;
+         gateAttempted=true;gateEvidence[0]=1;
+-        const bool bound=c.workLoop && Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)==c.workLoop;
++        auto loop=c.workLoop;
++        const bool bound=loop && c.controller && Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)==loop;
+         const bool api=callbackXE->adlnWorkLoopInGate && callbackXE->adlnWorkLoopTryClose && callbackXE->adlnWorkLoopOpen;
+         gateEvidence[1]=bound;gateEvidence[2]=api;
+         if(bound && api) {
+-            gateEvidence[3]=reinterpret_cast<bool (*)(const IOWorkLoop *)>(callbackXE->adlnWorkLoopInGate)(c.workLoop);
++            gateEvidence[3]=reinterpret_cast<bool (*)(const IOWorkLoop *)>(callbackXE->adlnWorkLoopInGate)(loop);
+             if(gateEvidence[3])gateReady=true;
+-            else if(reinterpret_cast<bool (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopTryClose)(c.workLoop)) {
+-                acquiredGate=c.workLoop;gateEvidence[4]=1;gateReady=true;
++            else if(reinterpret_cast<bool (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopTryClose)(loop)) {
++                gateGuard.release();
++                loop->retain();
++                gateGuard.loop=loop;gateGuard.openFn=callbackXE->adlnWorkLoopOpen;gateGuard.acquired=true;
++                gateEvidence[4]=1;gateReady=true;
+             }
+         }
+         gateEvidence[5]=gateReady;return gateReady;
+     };
++    if(dual && callbackXE->display13FBLifecycleHooksReady && power==c.power && c.controller &&
++       c.bridge.begun && !c.bridge.state.faulted && !c.bridge.state.suspended &&
++       c.workLoop && Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)==c.workLoop &&
++       callbackXE->adlnWorkLoopInGate && callbackXE->adlnWorkLoopTryClose && callbackXE->adlnWorkLoopOpen &&
++       !reinterpret_cast<bool (*)(const IOWorkLoop *)>(callbackXE->adlnWorkLoopInGate)(c.workLoop)) {
++        auto loop=c.workLoop;
++        loop->retain();
++        IOLockUnlock(c.lock);
++        Display13WakeGateOps gateOps {loop,callbackXE->adlnWorkLoopInGate,callbackXE->adlnWorkLoopTryClose};
++        const auto gateResult=Display13Wake::acquireGate(gateOps);
++        gateGuard.loop=loop;gateGuard.openFn=callbackXE->adlnWorkLoopOpen;gateGuard.acquired=gateResult.acquired;
++        IOLockLock(c.lock);
++        gateAttempted=true;gateEvidence[0]=1;gateEvidence[1]=1;gateEvidence[2]=1;
++        gateEvidence[3]=gateResult.inGate ? 1 : 0;gateEvidence[4]=gateResult.acquired ? 1 : 0;
++        gateReady=gateResult.ok && power==c.power && c.controller && c.workLoop==loop &&
++            Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)==loop;
++        gateEvidence[5]=gateReady;
++        if(gateResult.retries) {
++            IOLog("WhateverXe: Display13 stopEngine %s workLoop gate after %u retries\n",
++                gateResult.ok ? "acquired" : "TIMED OUT", gateResult.retries);
++        }
++    }
+     // No FB0 lifetime/connection assumption. For dual, keep the native gate
+     // across shared STOP and HPD restore; queued SW work runs after our exit.
+     auto restoreHPD=[&]() {
+@@ -11311,9 +11377,9 @@ void XE::stopDisplay13Engine(void *power,bool systemSuspend) {
+         if(dual && hpd!=Display13FBIRQ::Status::Complete)status=Display13DBUF::Status::Conflict;
+     };
+ 
+-	if(callbackXE->display13FBLifecycleHooksReady && c.bridge.begun && !c.bridge.state.faulted &&
++	if(callbackXE->display13FBLifecycleHooksReady && power==c.power && c.controller && c.bridge.begun && !c.bridge.state.faulted &&
+ 		c.bridge.state.suspended && !c.engineEnabled && c.clockStopped && !c.engine.domains)status=Display13DBUF::Status::Complete;
+-	else if(callbackXE->display13FBLifecycleHooksReady && c.bridge.begun && !c.bridge.state.faulted &&
++	else if(callbackXE->display13FBLifecycleHooksReady && power==c.power && c.controller && c.bridge.begun && !c.bridge.state.faulted &&
+ 		!c.bridge.state.suspended && !c.bridge.auxBusy() && !c.clockFaulted && !Display13WM::busyPipes(c.pipe) && !c.dbuf.updating &&
+ 		Display13Power::objectAssociations(power,0x80,c.controller,0x1C20)) {
+ 		if(!c.engineEnabled && c.clockStopped && !c.engine.domains)status=Display13DBUF::Status::Complete;
+@@ -11379,7 +11445,7 @@ void XE::stopDisplay13Engine(void *power,bool systemSuspend) {
+ 	if(hotplug[0])IORegistryEntry::getRegistryRoot()->setProperty("N97FBHotplugIdle",hotplug,sizeof(hotplug));
+ 	if(gateEvidence[0])IORegistryEntry::getRegistryRoot()->setProperty("N97FBEngineStopGate",gateEvidence,sizeof(gateEvidence));
+ 	if(irqRelease[0])IORegistryEntry::getRegistryRoot()->setProperty("N97FBEngineStopIRQ",irqRelease,sizeof(irqRelease));
+-	if(acquiredGate)reinterpret_cast<void (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopOpen)(acquiredGate);
++	gateGuard.release();
+ }
+ 
+ void XE::wrapAlderLakeNPowerOverride(void *power,bool enable) {
+@@ -11394,8 +11460,30 @@ void XE::wrapAlderLakeNPowerOverride(void *power,bool enable) {
+ 	// physical object has simulator=0. Do not force unrelated DDI/AUX domains.
+ 	if(!enable)stopDisplay13Engine(power,true);
+ 	uint64_t record[32] {},suspendIRQ[24] {};Display13Power::Result result;
+-	IOWorkLoop *acquiredGate=nullptr;IOLockLock(c.lock);
+-	if(callbackXE->display13FBLifecycleHooksReady && !enable && c.bridge.begun && !c.bridge.state.faulted &&
++	Display13WakeGateGuard gateGuard {};IOLockLock(c.lock);
++	bool gateAttempted=false;
++	if(callbackXE->display13FBLifecycleHooksReady && !enable && power==c.power && c.controller &&
++	   Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring) &&
++	   c.bridge.begun && !c.bridge.state.faulted && !c.bridge.state.suspended &&
++	   !c.engineEnabled && c.clockStopped && !c.dbuf.owned && !Display13WM::busyPipes(c.pipe) &&
++	   c.workLoop && Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)==c.workLoop &&
++	   callbackXE->adlnWorkLoopInGate && callbackXE->adlnWorkLoopTryClose && callbackXE->adlnWorkLoopOpen &&
++	   !reinterpret_cast<bool (*)(const IOWorkLoop *)>(callbackXE->adlnWorkLoopInGate)(c.workLoop)) {
++		auto loop=c.workLoop;
++		loop->retain();
++		IOLockUnlock(c.lock);
++		Display13WakeGateOps gateOps {loop,callbackXE->adlnWorkLoopInGate,callbackXE->adlnWorkLoopTryClose};
++		const auto gateResult=Display13Wake::acquireGate(gateOps);
++		gateGuard.loop=loop;gateGuard.openFn=callbackXE->adlnWorkLoopOpen;gateGuard.acquired=gateResult.acquired;
++		gateAttempted=true;
++		IOLockLock(c.lock);
++		if(gateResult.retries) {
++			IOLog("WhateverXe: Display13 powerOverride %s workLoop gate after %u retries\n",
++				gateResult.ok ? "acquired" : "TIMED OUT", gateResult.retries);
++		}
++	}
++	if(callbackXE->display13FBLifecycleHooksReady && !enable && power==c.power && c.controller &&
++		c.bridge.begun && !c.bridge.state.faulted &&
+ 		!c.engineEnabled && c.clockStopped && !c.dbuf.owned && !Display13WM::busyPipes(c.pipe)) {
+ 		if(c.bridge.state.suspended)result.status=Display13Power::Status::Complete;
+ 		else {
+@@ -11406,9 +11494,13 @@ void XE::wrapAlderLakeNPowerOverride(void *power,bool enable) {
+ 			if(multi && c.workLoop && Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)==c.workLoop &&
+ 			   callbackXE->adlnWorkLoopInGate && callbackXE->adlnWorkLoopTryClose && callbackXE->adlnWorkLoopOpen) {
+ 				suspendIRQ[3]=reinterpret_cast<bool (*)(const IOWorkLoop *)>(callbackXE->adlnWorkLoopInGate)(c.workLoop);
++				suspendIRQ[4]=gateGuard.acquired && gateGuard.loop==c.workLoop ? 1 : 0;
+ 				if(suspendIRQ[3])gated=true;
+-				else if(reinterpret_cast<bool (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopTryClose)(c.workLoop)) {
+-					acquiredGate=c.workLoop;suspendIRQ[4]=1;gated=true;
++				else if(!gateAttempted && reinterpret_cast<bool (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopTryClose)(c.workLoop)) {
++					gateGuard.release();
++					c.workLoop->retain();
++					gateGuard.loop=c.workLoop;gateGuard.openFn=callbackXE->adlnWorkLoopOpen;gateGuard.acquired=true;
++					suspendIRQ[4]=1;gated=true;
+ 				}
+ 			}
+ 			suspendIRQ[5]=gated;
+@@ -11448,7 +11540,7 @@ void XE::wrapAlderLakeNPowerOverride(void *power,bool enable) {
+ 	}
+ 	if(result.status!=Display13Power::Status::Complete && result.writes)adlnFault(c.bridge.state.faulted,__LINE__);
+ 	display13FBPowerRecord(record,8,enable,result);IOLockUnlock(c.lock);
+-	if(acquiredGate)reinterpret_cast<void (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopOpen)(acquiredGate);
++	gateGuard.release();
+ 	if(suspendIRQ[0])IORegistryEntry::getRegistryRoot()->setProperty("N97FBSuspendIRQ",suspendIRQ,sizeof(suspendIRQ));
+ 	adlnPublishPowerRecord("N97FBPowerOverride",record);
+ }
+@@ -11616,32 +11708,200 @@ bool XE::prepareDisplay13Wake(IOService *fb) {
+     auto &c=display13FBPower;
+     if(!c.lock || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return true;
+     auto controller=Display13FBMemory::field<IOService *>(fb,0x1D0);
++    const uint32_t fbIdx=Display13FBMemory::field<uint32_t>(fb,0x1DC);
++    Display13WakeGateGuard gateGuard {};
++    uint32_t wakeStats[12] {};
++    bool publishStats=false;
+     IOLockLock(c.lock);
+     if(controller!=c.controller || !c.bridge.begun){IOLockUnlock(c.lock);return true;}
+-    Display13FBBootIO io{c.map};const auto driver=io.read(Display13Power::Driver);
+-    const bool needed=c.restorePending || c.bridge.state.suspended || !(driver&3) ||
++    Display13FBBootIO io{c.map};
++    uint32_t driver=io.read(Display13Power::Driver);
++    bool needed=driver==UINT32_MAX || c.restorePending || c.bridge.state.suspended || !(driver&3) ||
+         (c.engineEnabled && !c.clockStopped && !display13RetainedEngine(false));
+-    const bool ready=driver!=UINT32_MAX && (!needed || restoreDisplay13ResourcesLocked(c.power,true));
++    bool ready=true;
++    if(needed) {
++        auto loop=c.workLoop;
++        const bool loopValid=loop && Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)==loop &&
++            callbackXE->adlnWorkLoopInGate && callbackXE->adlnWorkLoopTryClose && callbackXE->adlnWorkLoopOpen;
++        if(!loopValid) {
++            c.wakeStats.recordRestoreFailure(2,0);
++            display13WakeStatsSnapshotLocked(wakeStats);
++            IOLockUnlock(c.lock);
++            display13WakeStatsPublish(wakeStats);
++            IOLog("WhateverXe: Display13 prepareWake FB%u FAILED: workLoop unbound\n",fbIdx);
++            return false;
++        }
++        // Retain workLoop and drop c.lock BEFORE bounded gate acquisition to keep
++        // canonical lock order (c.workLoop -> c.lock) and survive concurrent wake work.
++        loop->retain();
++        IOLockUnlock(c.lock);
++        Display13WakeGateOps gateOps {loop,callbackXE->adlnWorkLoopInGate,callbackXE->adlnWorkLoopTryClose};
++        const auto gateResult=Display13Wake::acquireGate(gateOps);
++        gateGuard.loop=loop;
++        gateGuard.openFn=callbackXE->adlnWorkLoopOpen;
++        gateGuard.acquired=gateResult.acquired;
++        IOLockLock(c.lock);
++        c.wakeStats.recordGate(gateResult);
++        if(!gateResult.ok) {
++            c.wakeStats.recordRestoreFailure(2,gateResult.retries);
++            display13WakeStatsSnapshotLocked(wakeStats);
++            IOLockUnlock(c.lock);
++            gateGuard.release();
++            display13WakeStatsPublish(wakeStats);
++            IOLog("WhateverXe: Display13 prepareWake FB%u FAILED: workLoop gate timeout after %u retries\n",
++                fbIdx,gateResult.retries);
++            return false;
++        }
++        if(gateResult.retries) {
++            IOLog("WhateverXe: Display13 prepareWake FB%u acquired workLoop gate after %u retries\n",
++                fbIdx,gateResult.retries);
++        }
++        if(controller!=c.controller || !c.bridge.begun) {
++            display13WakeStatsSnapshotLocked(wakeStats);
++            IOLockUnlock(c.lock);
++            gateGuard.release();
++            display13WakeStatsPublish(wakeStats);
++            return true;
++        }
++        if(c.workLoop!=loop || Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)!=loop || !c.map) {
++            c.wakeStats.recordRestoreFailure(2,2);
++            display13WakeStatsSnapshotLocked(wakeStats);
++            IOLockUnlock(c.lock);
++            gateGuard.release();
++            display13WakeStatsPublish(wakeStats);
++            IOLog("WhateverXe: Display13 prepareWake FB%u FAILED: workLoop/map changed during wait\n",fbIdx);
++            return false;
++        }
++        // Check BAR0 readiness without ever calling IOSleep while holding c.lock.
++        Display13FBBootIO wakeIO{c.map};
++        driver=wakeIO.read(Display13Power::Driver);
++        if(driver==UINT32_MAX) {
++            auto barMap=c.map;
++            barMap->retain();
++            IOLockUnlock(c.lock);
++            Display13FBBootIO unlockedIO{barMap};
++            struct BarIO {
++                Display13FBBootIO &inner;
++                uint32_t read(uint32_t r) const { return inner.read(r); }
++                void sleepMs(unsigned ms) const { IOSleep(ms); }
++            } barIO {unlockedIO};
++            const auto barResult=Display13Wake::waitBarReady(barIO,Display13Power::Driver,driver);
++            barMap->release();
++            IOLockLock(c.lock);
++            c.wakeStats.recordBar(barResult);
++            if(!barResult.ok) {
++                c.wakeStats.recordRestoreFailure(3,barResult.retries);
++                display13WakeStatsSnapshotLocked(wakeStats);
++                IOLockUnlock(c.lock);
++                gateGuard.release();
++                display13WakeStatsPublish(wakeStats);
++                IOLog("WhateverXe: Display13 prepareWake FB%u FAILED: BAR0 Driver=0xffffffff after %u ms\n",
++                    fbIdx,barResult.retries);
++                return false;
++            }
++            if(barResult.retries) {
++                IOLog("WhateverXe: Display13 prepareWake FB%u BAR0 settled after %u ms (driver=0x%x)\n",
++                    fbIdx,barResult.retries,driver);
++            }
++            if(controller!=c.controller || !c.bridge.begun) {
++                display13WakeStatsSnapshotLocked(wakeStats);
++                IOLockUnlock(c.lock);
++                gateGuard.release();
++                display13WakeStatsPublish(wakeStats);
++                return true;
++            }
++            if(c.workLoop!=loop || Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)!=loop || !c.map) {
++                c.wakeStats.recordRestoreFailure(2,3);
++                display13WakeStatsSnapshotLocked(wakeStats);
++                IOLockUnlock(c.lock);
++                gateGuard.release();
++                display13WakeStatsPublish(wakeStats);
++                return false;
++            }
++        }
++        needed=c.restorePending || c.bridge.state.suspended || !(driver&3) ||
++            (c.engineEnabled && !c.clockStopped && !display13RetainedEngine(false));
++        ready=!needed || restoreDisplay13ResourcesLocked(c.power,true);
++        if(!ready) {
++            c.wakeStats.recordRestoreFailure(4,c.firstFaultLine);
++            IOLog("WhateverXe: Display13 prepareWake FB%u restoreResources FAILED (faulted=%u clkFault=%u dbufFault=%u line=%u)\n",
++                fbIdx,c.bridge.state.faulted?1U:0U,c.clockFaulted?1U:0U,c.dbuf.faulted?1U:0U,c.firstFaultLine);
++        }
++        display13WakeStatsSnapshotLocked(wakeStats);
++        publishStats=true;
++    }
+     unsigned ddi=UINT32_MAX;bool connected=false;
+     const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
+     if(ready && pipe<3 && c.pipe[pipe].powerPath.binding.status==TGLFBBinding::Status::Complete) {
+         ddi=c.pipe[pipe].powerPath.binding.ddi;
+         Display13TC::Port port;
+         if(Display13TC::Port::resolve(ddi,port) && c.tcMode[ddi-3].restorePending) {
+-            const auto sde=io.read(0xC4000),north=io.read(0x44470);
++            Display13FBBootIO hpdIO{c.map};
++            const auto sde=hpdIO.read(0xC4000),north=hpdIO.read(0x44470);
+             connected=sde==UINT32_MAX || north==UINT32_MAX || port.legacyHPD(sde) || port.altHPD(sde,north);
+         }
+     }
+     IOLockUnlock(c.lock);
++    // Release workLoop gate before TC port handshakes (which take c.lock).
++    gateGuard.release();
++    if(publishStats)display13WakeStatsPublish(wakeStats);
+     // A disconnected peer must reach native probing/teardown, not prevent
+     // every other FB from waking. Only this output's live TC link is required.
+-    return ready && (!connected || restoreDisplay13Ports(controller,ddi));
++    const bool portsOk=!connected || restoreDisplay13Ports(controller,ddi);
++    if(!ready || !portsOk) {
++        IOLog("WhateverXe: Display13 prepareWake FB%u returning false (ready=%u connected=%u ddi=%u portsOk=%u)\n",
++            fbIdx,ready?1U:0U,connected?1U:0U,ddi,portsOk?1U:0U);
++    }
++    return ready && portsOk;
+ }
+ 
+ void XE::wrapAlderLakeNPowerRestore(void *power,bool waking) {
+     auto &c=display13FBPower;if(!c.lock || power!=c.power || !c.controller)return;
+-    IOLockLock(c.lock);const bool ready=restoreDisplay13ResourcesLocked(power,waking);
+-    auto controller=static_cast<IOService *>(c.controller);IOLockUnlock(c.lock);
++    Display13WakeGateGuard gateGuard {};
++    uint32_t wakeStats[12] {};
++    IOLockLock(c.lock);
++    if(power!=c.power || !c.controller || !c.bridge.begun){IOLockUnlock(c.lock);return;}
++    auto loop=c.workLoop;
++    const bool loopValid=loop && Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)==loop &&
++        callbackXE->adlnWorkLoopInGate && callbackXE->adlnWorkLoopTryClose && callbackXE->adlnWorkLoopOpen;
++    if(loopValid) {
++        loop->retain();
++        IOLockUnlock(c.lock);
++        Display13WakeGateOps gateOps {loop,callbackXE->adlnWorkLoopInGate,callbackXE->adlnWorkLoopTryClose};
++        const auto gateResult=Display13Wake::acquireGate(gateOps);
++        gateGuard.loop=loop;
++        gateGuard.openFn=callbackXE->adlnWorkLoopOpen;
++        gateGuard.acquired=gateResult.acquired;
++        IOLockLock(c.lock);
++        c.wakeStats.recordGate(gateResult);
++        if(!gateResult.ok) {
++            c.wakeStats.recordRestoreFailure(2,gateResult.retries);
++            display13WakeStatsSnapshotLocked(wakeStats);
++            IOLockUnlock(c.lock);
++            gateGuard.release();
++            display13WakeStatsPublish(wakeStats);
++            IOLog("WhateverXe: Display13 powerRestore(waking=%u) FAILED: workLoop gate timeout after %u retries\n",
++                waking?1U:0U,gateResult.retries);
++            return;
++        }
++        if(gateResult.retries) {
++            IOLog("WhateverXe: Display13 powerRestore(waking=%u) acquired workLoop gate after %u retries\n",
++                waking?1U:0U,gateResult.retries);
++        }
++    }
++    const bool stillValid=power==c.power && c.controller &&
++        (!loopValid || (c.workLoop==loop && Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)==loop));
++    const bool ready=stillValid && restoreDisplay13ResourcesLocked(power,waking);
++    if(!ready) {
++        c.wakeStats.recordRestoreFailure(4,c.firstFaultLine);
++        IOLog("WhateverXe: Display13 powerRestore(waking=%u) restoreResources FAILED (stillValid=%u faulted=%u clkFault=%u line=%u)\n",
++            waking?1U:0U,stillValid?1U:0U,c.bridge.state.faulted?1U:0U,c.clockFaulted?1U:0U,c.firstFaultLine);
++    }
++    display13WakeStatsSnapshotLocked(wakeStats);
++    auto controller=static_cast<IOService *>(c.controller);
++    IOLockUnlock(c.lock);
++    gateGuard.release();
++    display13WakeStatsPublish(wakeStats);
+     if(ready)restoreDisplay13Ports(controller);
+ }
+ 
+diff --git a/tests/README.md b/tests/README.md
+index 199ceb9..b195f31 100644
+--- a/tests/README.md
++++ b/tests/README.md
+@@ -846,3 +846,17 @@ boundary. The existing Display13 PWM branch also makes no AUX calls and preserve
+ the modeled sink. `profile_admission` and `framebuffer_common[_native]` separately
+ protect Display12 backend selection and installation dispatch; their combination
+ is not a full kernel startup replay.
++
++`display13_wake_gate_cpp` and `display13_wake_gate` cover the Display13
++sleep/wake `IOWorkLoop` gate acquisition and BAR0 settle contract from
++[issue #252](https://github.com/b00t0x/WhateverXe/issues/252). The C++ job
++checks bounded spin/sleep retry limits, immediate and last-attempt success,
++permanent-contention timeout, BAR0 `0xFFFFFFFF` settling/timeout, PG0 fuse wait,
++and `WEXDisplay13WakeGate` statistics. The Python job executes the production
++`prepareDisplay13Wake`, `wrapAlderLakeNPowerRestore`, `stopDisplay13Engine`, and
++`wrapAlderLakeNPowerOverride` bodies under a strict lock-order and refcount
++harness: `c.lock` must be dropped before acquiring `c.workLoop` (canonical
++`workLoop -> c.lock` order) or sleeping on BAR0, post-wait state changes must
++fail closed without leaking locks or references, and four semantic mutations
++must be rejected. Real IOKit scheduling, PCI D3->D0 resume timing, and physical
++panel wake require hardware validation.
+diff --git a/tests/display13_wake_gate.cpp b/tests/display13_wake_gate.cpp
+new file mode 100644
+index 0000000..453af7f
+--- /dev/null
++++ b/tests/display13_wake_gate.cpp
+@@ -0,0 +1,172 @@
++#include "kern_display13_wake_gate.hpp"
++
++#include <cassert>
++#include <cstdio>
++
++namespace {
++
++struct MockGateOps {
++    bool alreadyInGate {};
++    unsigned failAttempts {};
++    unsigned tryCalls {};
++    unsigned delayCalls {};
++    unsigned sleepCalls {};
++
++    bool inGate() const { return alreadyInGate; }
++    bool tryCloseGate() {
++        ++tryCalls;
++        return tryCalls > failAttempts;
++    }
++    void delayUs(unsigned) { ++delayCalls; }
++    void sleepMs(unsigned) { ++sleepCalls; }
++};
++
++struct MockBarIO {
++    unsigned invalidReads {};
++    uint32_t settledValue {0x3};
++    unsigned reads {};
++    unsigned sleepCalls {};
++
++    uint32_t read(uint32_t) {
++        ++reads;
++        return reads <= invalidReads ? UINT32_MAX : settledValue;
++    }
++    void sleepMs(unsigned) { ++sleepCalls; }
++};
++
++struct MockFuseIO {
++    unsigned unreadyReads {};
++    uint32_t readyValue {1U << 27};
++    unsigned reads {};
++    unsigned delayCalls {};
++    unsigned sleepCalls {};
++
++    uint32_t read(uint32_t) {
++        ++reads;
++        return reads <= unreadyReads ? 0U : readyValue;
++    }
++    void delayUs(unsigned) { ++delayCalls; }
++    void sleepMs(unsigned) { ++sleepCalls; }
++};
++
++} // namespace
++
++int main() {
++    using namespace Display13Wake;
++
++    // 1. Caller already in gate: zero tries, not acquired.
++    {
++        MockGateOps ops {true, 100};
++        const auto r = acquireGate(ops);
++        assert(r.ok && r.inGate && !r.acquired && r.retries == 0);
++        assert(ops.tryCalls == 0 && ops.delayCalls == 0 && ops.sleepCalls == 0);
++    }
++
++    // 2. Immediate acquisition on first try.
++    {
++        MockGateOps ops {false, 0};
++        const auto r = acquireGate(ops);
++        assert(r.ok && !r.inGate && r.acquired && r.retries == 0);
++        assert(ops.tryCalls == 1 && ops.delayCalls == 0 && ops.sleepCalls == 0);
++    }
++
++    // 3. Contention cleared during fast spin phase.
++    {
++        MockGateOps ops {false, 3};
++        const auto r = acquireGate(ops);
++        assert(r.ok && r.acquired && r.retries == 3);
++        assert(ops.tryCalls == 4 && ops.delayCalls == 3 && ops.sleepCalls == 0);
++    }
++
++    // 4. Contention cleared during ms sleep phase (multi-ms wake overlap).
++    {
++        MockGateOps ops {false, 25};
++        const auto r = acquireGate(ops);
++        assert(r.ok && r.acquired && r.retries == 25);
++        assert(ops.tryCalls == 26 && ops.delayCalls == DefaultFastSpins && ops.sleepCalls == 20);
++    }
++
++    // 5. Acquisition on the very last attempt succeeds.
++    {
++        const unsigned lastAttempt = DefaultFastSpins + DefaultMaxGateWaitMs;
++        MockGateOps ops {false, lastAttempt};
++        const auto r = acquireGate(ops);
++        assert(r.ok && r.acquired && r.retries == lastAttempt);
++        assert(ops.tryCalls == lastAttempt + 1 && ops.sleepCalls == DefaultMaxGateWaitMs);
++    }
++
++    // 6. Permanent contention bounds wait (deadlock-free timeout).
++    {
++        MockGateOps ops {false, 999999};
++        const auto r = acquireGate(ops);
++        assert(!r.ok && !r.acquired && !r.inGate);
++        assert(r.retries == DefaultFastSpins + DefaultMaxGateWaitMs + 1);
++        assert(ops.delayCalls == DefaultFastSpins && ops.sleepCalls == DefaultMaxGateWaitMs);
++    }
++
++    // 7. BAR0 immediately valid: zero sleeps.
++    {
++        MockBarIO io {0, 0x403};
++        uint32_t v = 0;
++        const auto r = waitBarReady(io, 0x45404, v);
++        assert(r.ok && r.retries == 0 && v == 0x403 && io.sleepCalls == 0);
++    }
++
++    // 8. BAR0 settles after 12 ms D3 -> D0 wake delay.
++    {
++        MockBarIO io {12, 0x3};
++        uint32_t v = 0;
++        const auto r = waitBarReady(io, 0x45404, v);
++        assert(r.ok && r.retries == 12 && v == 0x3 && io.sleepCalls == 12);
++    }
++
++    // 9. BAR0 remains 0xFFFFFFFF: bounded timeout.
++    {
++        MockBarIO io {999, 0x3};
++        uint32_t v = 0;
++        const auto r = waitBarReady(io, 0x45404, v);
++        assert(!r.ok && r.retries == DefaultMaxBarWaitMs && v == UINT32_MAX);
++    }
++
++    // 10. PG0 fuse immediately ready.
++    {
++        MockFuseIO io {0, 1U << 27};
++        uint32_t f = 0;
++        const auto r = waitPG0Fuse(io, 0x42000, 1U << 27, f);
++        assert(r.ok && r.retries == 0 && f == (1U << 27) && io.delayCalls == 0 && io.sleepCalls == 0);
++    }
++
++    // 11. PG0 fuse settles after fast spins + 2 ms sleep.
++    {
++        MockFuseIO io {7, 0xF8000000U};
++        uint32_t f = 0;
++        const auto r = waitPG0Fuse(io, 0x42000, 1U << 27, f);
++        assert(r.ok && r.retries == 7 && io.delayCalls == DefaultPG0FastSpins && io.sleepCalls == 2);
++    }
++
++    // 12. PG0 fuse timeout bounds wait.
++    {
++        MockFuseIO io {999, 1U << 27};
++        uint32_t f = 0;
++        const auto r = waitPG0Fuse(io, 0x42000, 1U << 27, f);
++        assert(!r.ok && r.retries == DefaultPG0FastSpins + DefaultPG0MaxWaitMs);
++    }
++
++    // 13. Stats aggregation.
++    {
++        Stats s {};
++        s.recordGate({true, true, false, 4});
++        s.recordGate({true, true, false, 19});
++        s.recordGate({false, false, false, 506});
++        s.recordBar({true, 3});
++        s.recordPG0({true, 2});
++        s.recordRestoreFailure(4, 6);
++        assert(s.wakeCalls == 3 && s.gateRetriesTotal == 529 && s.gateMaxRetries == 506 && s.gateTimeouts == 1);
++        assert(s.barRetriesTotal == 3 && s.barTimeouts == 0);
++        assert(s.pg0RetriesTotal == 2 && s.pg0Timeouts == 0);
++        assert(s.restoreFailures == 1 && s.lastFailureStage == 4 && s.lastFailureStatus == 6);
++    }
++
++    std::printf("display13_wake_gate: ok (13 test groups passed)\n");
++    return 0;
++}
+diff --git a/tests/display13_wake_gate.py b/tests/display13_wake_gate.py
+new file mode 100644
+index 0000000..3ec4b80
+--- /dev/null
++++ b/tests/display13_wake_gate.py
+@@ -0,0 +1,519 @@
++#!/usr/bin/env python3
++"""Production Display13 wake gate and canonical lock-order contract test.
++
++Extracts the real production Display13WakeGateOps, Display13WakeGateGuard,
++prepareDisplay13Wake, wrapAlderLakeNPowerRestore, stopDisplay13Engine, and
++wrapAlderLakeNPowerOverride bodies from WhateverXe/kern_xe.cpp and executes
++them under a strict lock-order, refcount, and contention harness.
++
++Also verifies four semantic mutations (missing c.lock drop, single-shot gate
++acquisition, missing BAR0 settle wait, and missing post-wait workLoop
++re-validation) fail this contract.
++"""
++from pathlib import Path
++import re
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCE = (ROOT / "WhateverXe/kern_xe.cpp").read_text()
++
++
++def extract_block(text: str, pattern: str) -> str:
++    m = re.search(pattern, text, re.S)
++    assert m is not None, f"Failed to extract pattern: {pattern}"
++    return m.group(0)
++
++
++HELPERS = extract_block(
++    SOURCE,
++    r"struct Display13WakeGateOps \{.*?static void display13WakeStatsPublish\(uint32_t \(&rec\)\[12\]\) \{.*?\n\}",
++)
++STOP_ENGINE = extract_block(SOURCE, r"void XE::stopDisplay13Engine\(void \*power,bool systemSuspend\) \{.*?\n\}")
++POWER_OVERRIDE = extract_block(SOURCE, r"void XE::wrapAlderLakeNPowerOverride\(void \*power,bool enable\) \{.*?\n\}")
++PREPARE_WAKE = extract_block(SOURCE, r"bool XE::prepareDisplay13Wake\(IOService \*fb\) \{.*?\n\}")
++POWER_RESTORE = extract_block(SOURCE, r"void XE::wrapAlderLakeNPowerRestore\(void \*power,bool waking\) \{.*?\n\}")
++
++HARNESS = r'''
++#include "kern_display13_wake_gate.hpp"
++#include "kern_display13_fb_memory.hpp"
++#include "kern_display13_fb_irq.hpp"
++#include "kern_display13_dbuf.hpp"
++#include "kern_display13_clock.hpp"
++#include "kern_display13_power.hpp"
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <new>
++#include <vector>
++
++using mach_vm_address_t = uintptr_t;
++
++struct IOLock {
++    int held {0};
++};
++static IOLock gOwnerLock;
++static bool gAllowLockOrderViolation = false;
++static unsigned gLockOrderViolations = 0;
++static unsigned gDelayCalls = 0;
++static unsigned gSleepCalls = 0;
++static unsigned gPublishCalls = 0;
++static uint32_t gLastWakeStats[12] {};
++
++static void IOLockLock(IOLock *l) { assert(l && l->held == 0); l->held = 1; }
++static void IOLockUnlock(IOLock *l) { assert(l && l->held == 1); l->held = 0; }
++
++static void checkNotHoldingOwnerLock() {
++    if (gOwnerLock.held != 0) {
++        ++gLockOrderViolations;
++        if (!gAllowLockOrderViolation) assert(false && "canonical lock order violated: c.lock held");
++    }
++}
++
++static void IODelay(unsigned) { checkNotHoldingOwnerLock(); ++gDelayCalls; }
++static void IOSleep(unsigned) { checkNotHoldingOwnerLock(); ++gSleepCalls; }
++static void IOLog(const char *, ...) {}
++
++struct OSMetaClass {
++    size_t sz;
++    size_t getClassSize() const { return sz; }
++};
++struct IOService {
++    OSMetaClass meta {0x4B90};
++    alignas(8) uint8_t storage[0x4B90] {};
++    const OSMetaClass *getMetaClass() const { return &meta; }
++};
++struct IOWorkLoop {
++    int refs {1};
++    bool gateHeld {false};
++    unsigned failTries {0};
++    unsigned tryCalls {0};
++    unsigned openCalls {0};
++    bool mutateLoopOnTry {false};
++    IOWorkLoop *replacementLoop {nullptr};
++    void retain() { ++refs; }
++    void release() { assert(refs > 0); --refs; }
++};
++struct IOMemoryMap {
++    int refs {1};
++    std::vector<uint32_t> regs = std::vector<uint32_t>(0x400000);
++    unsigned invalidDriverReads {0};
++    unsigned driverReads {0};
++    void retain() { ++refs; }
++    void release() { assert(refs > 0); --refs; }
++    uintptr_t getVirtualAddress() { return reinterpret_cast<uintptr_t>(regs.data()); }
++};
++
++struct IORegistryEntry {
++    static IORegistryEntry *getRegistryRoot() { static IORegistryEntry r; return &r; }
++    void setProperty(const char *key, const void *data, unsigned len) {
++        if (!std::strcmp(key, "WEXDisplay13WakeGate")) {
++            checkNotHoldingOwnerLock();
++            assert(len == sizeof(gLastWakeStats));
++            std::memcpy(gLastWakeStats, data, len);
++            ++gPublishCalls;
++        }
++    }
++};
++
++struct Display13FBBootIO {
++    IOMemoryMap *map;
++    bool readable(uint32_t r) const { return map && r < 0x1000000; }
++    uint32_t read(uint32_t r) const {
++        if (!map || r >= 0x1000000) return UINT32_MAX;
++        if (r == Display13Power::Driver) {
++            ++map->driverReads;
++            if (map->driverReads <= map->invalidDriverReads) return UINT32_MAX;
++        }
++        return map->regs[r / 4];
++    }
++    void write(uint32_t r, uint32_t v) const { if (map && r < 0x1000000) map->regs[r / 4] = v; }
++    void delayUs(unsigned) const {}
++};
++using Display13FBPowerIO = Display13FBBootIO;
++using Display13FBDBUFIO = Display13FBBootIO;
++using Display13FBClockIO = Display13FBBootIO;
++struct Display13FBIRQIO {
++    uintptr_t base {};
++    bool readable(uint32_t) const { return true; }
++    uint32_t read(uint32_t) const { return 0; }
++    void write(uint32_t, uint32_t) const {}
++};
++
++namespace Display13FBTopology {
++struct Wiring { bool multi {true}; };
++static bool multiOutputWiring(const Wiring &w) { return w.multi; }
++}
++
++namespace TGLFBBinding {
++enum class Status { None, Complete };
++struct Binding { Status status {Status::None}; uint32_t ddi {0}; };
++struct Path { Binding binding; };
++}
++
++namespace Display13WM {
++template<class T>
++static uint32_t busyPipes(const T &) { return 0; }
++}
++
++struct PipeCtx {
++    IOService *memoryFramebuffer {};
++    TGLFBBinding::Path powerPath;
++};
++
++struct FakeBridge {
++    bool begun {true};
++    bool bootAdopted {true};
++    Display13Power::State state {};
++    bool auxBusy() const { return false; }
++    Display13Power::Result suspend(Display13FBPowerIO &) {
++        Display13Power::Result r;
++        state.suspended = true;
++        r.status = Display13Power::Status::Complete;
++        return r;
++    }
++};
++
++struct Context {
++    IOLock *lock {&gOwnerLock};
++    void *power {};
++    void *controller {};
++    IOMemoryMap *map {};
++    IOWorkLoop *workLoop {};
++    FakeBridge bridge;
++    Display13Power::Lease engine;
++    Display13DBUF::State dbuf;
++    Display13Clock::Readout clock;
++    bool clockFaulted {false}, clockStopped {true}, engineEnabled {false};
++    bool restorePending {false};
++    uint64_t resumeClockHz {652800000};
++    uint32_t writes {0}, firstFaultLine {0};
++    PipeCtx pipe[3];
++    struct { bool restorePending {false}; } tcMode[4];
++    Display13Wake::Stats wakeStats {};
++} display13FBPower;
++
++struct {
++    void *lock {};
++    uintptr_t base {};
++    unsigned handlers {0}, softwareHandlers {0};
++    struct { unsigned total {0}, display {0}; } scopes;
++    Display13FBIRQ::State state {};
++    bool quiescing {false};
++    uint32_t blockedPipes {0};
++} display13FBIRQ;
++
++static unsigned IOSimpleLockLockDisableInterrupt(void *) { return 0; }
++static void IOSimpleLockUnlockEnableInterrupt(void *, unsigned) {}
++static bool adlnIRQOwner(IOService *) { return true; }
++static void adlnFault(bool &flag, unsigned line) { flag = true; display13FBPower.firstFaultLine = line; }
++static void adlnInvalidateWM() {}
++struct Display13FBClockGuard {};
++static bool adlnBeginClockGuard(Display13FBClockGuard &) { return true; }
++static void adlnEndClockGuard(Display13FBClockGuard &, bool) {}
++static Display13Clock::Variant display13ClockVariant() { return Display13Clock::Variant::ADLP; }
++static void display13FBPowerRecord(uint64_t *, unsigned, bool, const Display13Power::Result &) {}
++static void adlnPublishPowerRecord(const char *, uint64_t *) {}
++static bool display13RetainedEngine(bool) { return true; }
++static void finishDisplay13TCShutdown(void *) {}
++
++namespace Display13FBMemory {
++static unsigned boundPipe(const PipeCtx (&)[3], IOService *) { return 3; }
++}
++
++static unsigned gRestoreCalls = 0;
++static bool gRestoreResult = true;
++static unsigned gPortRestoreCalls = 0;
++static bool gPortRestoreResult = true;
++static bool gSawGateHeldInRestore = false;
++
++struct XE {
++    bool display13FBLifecycleHooksReady {true};
++    Display13FBTopology::Wiring adlnOutputWiring {true};
++    uintptr_t adlnWorkLoopInGate {0}, adlnWorkLoopTryClose {0}, adlnWorkLoopOpen {0};
++    uintptr_t display13ShutdownPowerCaller {0};
++
++    static bool restoreDisplay13ResourcesLocked(void *power, bool waking) {
++        assert(gOwnerLock.held == 1);
++        auto *loop = display13FBPower.workLoop;
++        gSawGateHeldInRestore = loop && loop->gateHeld;
++        ++gRestoreCalls;
++        (void)power; (void)waking;
++        if (gRestoreResult) {
++            display13FBPower.bridge.state.suspended = false;
++            display13FBPower.restorePending = false;
++            display13FBPower.engineEnabled = true;
++            display13FBPower.clockStopped = false;
++        }
++        return gRestoreResult;
++    }
++    static bool restoreDisplay13Ports(IOService *, unsigned = UINT32_MAX) {
++        checkNotHoldingOwnerLock();
++        if (display13FBPower.workLoop) assert(!display13FBPower.workLoop->gateHeld);
++        ++gPortRestoreCalls;
++        return gPortRestoreResult;
++    }
++    static void stopDisplay13Engine(void *power, bool systemSuspend);
++    static void wrapAlderLakeNPowerOverride(void *power, bool enable);
++    static bool prepareDisplay13Wake(IOService *fb);
++    static void wrapAlderLakeNPowerRestore(void *power, bool waking);
++};
++static XE *callbackXE = nullptr;
++
++static bool mockInGate(const IOWorkLoop *l) { return l && l->gateHeld; }
++static bool mockTryClose(IOWorkLoop *l) {
++    checkNotHoldingOwnerLock();
++    assert(l);
++    ++l->tryCalls;
++    if (l->mutateLoopOnTry && l->tryCalls == 1) {
++        display13FBPower.workLoop = l->replacementLoop;
++    }
++    if (l->tryCalls > l->failTries) {
++        l->gateHeld = true;
++        return true;
++    }
++    return false;
++}
++static void mockOpenGate(IOWorkLoop *l) {
++    checkNotHoldingOwnerLock();
++    assert(l && l->gateHeld);
++    l->gateHeld = false;
++    ++l->openCalls;
++}
++
++HELPERS
++STOP_ENGINE
++POWER_OVERRIDE
++PREPARE_WAKE
++POWER_RESTORE
++
++struct Fixture {
++    XE xe;
++    IOService fb;
++    alignas(8) uint8_t ctl[0x1C20] {};
++    alignas(8) uint8_t power[0x80] {};
++    IOWorkLoop loop;
++    IOWorkLoop otherLoop;
++    IOMemoryMap map;
++
++    Fixture() {
++        callbackXE = &xe;
++        xe.adlnWorkLoopInGate = reinterpret_cast<uintptr_t>(mockInGate);
++        xe.adlnWorkLoopTryClose = reinterpret_cast<uintptr_t>(mockTryClose);
++        xe.adlnWorkLoopOpen = reinterpret_cast<uintptr_t>(mockOpenGate);
++
++        auto *fbBytes = reinterpret_cast<uint8_t *>(&fb);
++        std::memcpy(fbBytes + 0x1D0, &ctlPtr, sizeof(ctlPtr));
++        uint32_t fbIdx = 0;
++        std::memcpy(fbBytes + 0x1DC, &fbIdx, sizeof(fbIdx));
++
++        void *pLoop = &loop;
++        std::memcpy(ctl + 0xE00, &pLoop, sizeof(pLoop));
++        void *pPower = power;
++        std::memcpy(ctl + 0xC8, &pPower, sizeof(pPower));
++        std::memcpy(ctl + 0xC40, &pPower, sizeof(pPower));
++        void *pCtl = ctl;
++        std::memcpy(power + 0x10, &pCtl, sizeof(pCtl));
++
++        auto &c = display13FBPower;
++        c.~Context();
++        new (&c) Context;
++        c.lock = &gOwnerLock;
++        c.power = power;
++        c.controller = ctl;
++        c.map = &map;
++        c.workLoop = &loop;
++        c.bridge.begun = true;
++        c.bridge.state.ready = true;
++        c.bridge.state.suspended = true;
++        c.bridge.state.allowed = 1;
++        c.restorePending = true;
++        map.regs[Display13Power::Driver / 4] = 0x3;
++
++        gOwnerLock.held = 0;
++        gLockOrderViolations = 0;
++        gDelayCalls = 0;
++        gSleepCalls = 0;
++        gPublishCalls = 0;
++        gRestoreCalls = 0;
++        gRestoreResult = true;
++        gPortRestoreCalls = 0;
++        gPortRestoreResult = true;
++        gSawGateHeldInRestore = false;
++        std::memset(gLastWakeStats, 0, sizeof(gLastWakeStats));
++    }
++
++    void *ctlPtr = ctl;
++};
++
++int main() {
++    // 1. prepareDisplay13Wake: contention retry succeeds (8 failed tries -> 9th succeeds).
++    {
++        Fixture f;
++        f.loop.failTries = 8;
++        const bool ok = XE::prepareDisplay13Wake(&f.fb);
++        assert(ok);
++        assert(gRestoreCalls == 1 && gSawGateHeldInRestore);
++        assert(gOwnerLock.held == 0 && !f.loop.gateHeld && f.loop.refs == 1 && f.loop.openCalls == 1);
++        assert(gLockOrderViolations == 0 && gDelayCalls == Display13Wake::DefaultFastSpins && gSleepCalls == 3);
++        assert(gPublishCalls == 1 && gLastWakeStats[1] == 1 && gLastWakeStats[2] == 8 && gLastWakeStats[4] == 0);
++    }
++
++    // 2. prepareDisplay13Wake: gate timeout fails closed without leaking lock/refcount.
++    {
++        Fixture f;
++        f.loop.failTries = 999999;
++        const bool ok = XE::prepareDisplay13Wake(&f.fb);
++        assert(!ok);
++        assert(gRestoreCalls == 0);
++        assert(gOwnerLock.held == 0 && !f.loop.gateHeld && f.loop.refs == 1 && f.loop.openCalls == 0);
++        assert(gLockOrderViolations == 0);
++        assert(gPublishCalls == 1 && gLastWakeStats[4] == 1 && gLastWakeStats[9] == 1 && gLastWakeStats[10] == 2);
++    }
++
++    // 3. prepareDisplay13Wake: transient BAR0 0xFFFFFFFF settles after 5 ms (outside c.lock).
++    {
++        Fixture f;
++        f.map.invalidDriverReads = 7; // initial + post-gate + waitBarReady initial + 4 sleeps -> settles on 5th sleep
++        const bool ok = XE::prepareDisplay13Wake(&f.fb);
++        assert(ok);
++        assert(gRestoreCalls == 1 && gOwnerLock.held == 0 && !f.loop.gateHeld && f.loop.refs == 1 && f.map.refs == 1);
++        assert(gLockOrderViolations == 0 && gSleepCalls == 5);
++        assert(gLastWakeStats[5] == 5 && gLastWakeStats[6] == 0);
++    }
++
++    // 4. prepareDisplay13Wake: persistent BAR0 0xFFFFFFFF times out cleanly.
++    {
++        Fixture f;
++        f.map.invalidDriverReads = 9999;
++        const bool ok = XE::prepareDisplay13Wake(&f.fb);
++        assert(!ok);
++        assert(gRestoreCalls == 0 && gOwnerLock.held == 0 && !f.loop.gateHeld && f.loop.refs == 1 && f.map.refs == 1);
++        assert(gLockOrderViolations == 0);
++        assert(gLastWakeStats[6] == 1 && gLastWakeStats[9] == 1 && gLastWakeStats[10] == 3);
++    }
++
++    // 5. prepareDisplay13Wake: c.workLoop mutated while c.lock dropped -> fail closed.
++    {
++        Fixture f;
++        f.loop.mutateLoopOnTry = true;
++        f.loop.replacementLoop = &f.otherLoop;
++        const bool ok = XE::prepareDisplay13Wake(&f.fb);
++        assert(!ok);
++        assert(gRestoreCalls == 0 && gOwnerLock.held == 0 && !f.loop.gateHeld && f.loop.refs == 1 && f.loop.openCalls == 1);
++        assert(gLastWakeStats[9] == 1 && gLastWakeStats[10] == 2 && gLastWakeStats[11] == 2);
++    }
++
++    // 6. wrapAlderLakeNPowerRestore: contention retry succeeds, gate released before restoreDisplay13Ports.
++    {
++        Fixture f;
++        f.loop.failTries = 4;
++        XE::wrapAlderLakeNPowerRestore(f.power, true);
++        assert(gRestoreCalls == 1 && gSawGateHeldInRestore && gPortRestoreCalls == 1);
++        assert(gOwnerLock.held == 0 && !f.loop.gateHeld && f.loop.refs == 1 && f.loop.openCalls == 1);
++        assert(gLockOrderViolations == 0 && gDelayCalls == 4);
++    }
++
++    // 7. wrapAlderLakeNPowerRestore: gate timeout fails closed without calling restore or ports.
++    {
++        Fixture f;
++        f.loop.failTries = 999999;
++        XE::wrapAlderLakeNPowerRestore(f.power, false);
++        assert(gRestoreCalls == 0 && gPortRestoreCalls == 0);
++        assert(gOwnerLock.held == 0 && !f.loop.gateHeld && f.loop.refs == 1 && f.loop.openCalls == 0);
++        assert(gLockOrderViolations == 0 && gLastWakeStats[4] == 1);
++    }
++
++    // 8. stopDisplay13Engine: acquires contended gate outside c.lock and releases cleanly.
++    {
++        Fixture f;
++        display13FBPower.bridge.state.suspended = false;
++        display13FBPower.engineEnabled = false;
++        display13FBPower.clockStopped = true;
++        f.loop.failTries = 3;
++        XE::stopDisplay13Engine(f.power, false);
++        assert(gOwnerLock.held == 0 && !f.loop.gateHeld && f.loop.refs == 1 && f.loop.openCalls == 1);
++        assert(gLockOrderViolations == 0 && gDelayCalls == 3);
++    }
++
++    // 9. wrapAlderLakeNPowerOverride(false): acquires contended gate outside c.lock and suspends cleanly.
++    {
++        Fixture f;
++        display13FBPower.bridge.state.suspended = false;
++        display13FBPower.engineEnabled = false;
++        display13FBPower.clockStopped = true;
++        f.loop.failTries = 2;
++        XE::wrapAlderLakeNPowerOverride(f.power, false);
++        assert(gOwnerLock.held == 0 && !f.loop.gateHeld && f.loop.refs == 1 && f.loop.openCalls >= 1);
++        assert(gLockOrderViolations == 0);
++    }
++
++    std::puts("PASS production display13_wake_gate: canonical lock order, bounded retries, BAR0 settle, and fail-closed re-validation");
++    return 0;
++}
++'''
++
++
++def build_and_run(prepare_src: str, expect_ok: bool, label: str) -> None:
++    code = (
++        HARNESS
++        .replace("HELPERS", HELPERS)
++        .replace("STOP_ENGINE", STOP_ENGINE)
++        .replace("POWER_OVERRIDE", POWER_OVERRIDE)
++        .replace("PREPARE_WAKE", prepare_src)
++        .replace("POWER_RESTORE", POWER_RESTORE)
++    )
++    with tempfile.TemporaryDirectory(prefix="d13-wake-gate-") as d:
++        p = Path(d)
++        (p / "test.cpp").write_text(code)
++        subprocess.run(
++            [
++                "clang++", "-std=c++17", "-O1", "-g",
++                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
++                "-I" + str(ROOT / "WhateverXe"),
++                str(p / "test.cpp"), "-o", str(p / "test"),
++            ],
++            check=True,
++        )
++        proc = subprocess.run([str(p / "test")], capture_output=True, text=True)
++        if expect_ok:
++            assert proc.returncode == 0, f"{label} unexpectedly failed:\n{proc.stdout}\n{proc.stderr}"
++            print(proc.stdout.strip())
++        else:
++            assert proc.returncode != 0, f"mutation '{label}' unexpectedly PASSED!"
++
++
++def main() -> None:
++    build_and_run(PREPARE_WAKE, True, "production")
++
++    # Semantic mutations: each must fail the production contract.
++    m1 = PREPARE_WAKE.replace("IOLockUnlock(c.lock);\n        Display13WakeGateOps", "Display13WakeGateOps", 1)
++    assert m1 != PREPARE_WAKE
++    build_and_run(m1, False, "missing-c-lock-drop")
++
++    m2 = PREPARE_WAKE.replace(
++        "const auto gateResult=Display13Wake::acquireGate(gateOps);",
++        "const Display13Wake::GateResult gateResult{gateOps.tryCloseGate(),true,false,0};",
++        1,
++    )
++    assert m2 != PREPARE_WAKE
++    build_and_run(m2, False, "single-shot-tryCloseGate")
++
++    m3 = PREPARE_WAKE.replace(
++        "const auto barResult=Display13Wake::waitBarReady(barIO,Display13Power::Driver,driver);",
++        "const Display13Wake::WaitResult barResult{false,0};",
++        1,
++    )
++    assert m3 != PREPARE_WAKE
++    build_and_run(m3, False, "missing-bar0-wait")
++
++    m4 = PREPARE_WAKE.replace("if(c.workLoop!=loop || ", "if(false && ", 1)
++    assert m4 != PREPARE_WAKE
++    build_and_run(m4, False, "missing-workloop-revalidation")
++
++    print("PASS display13_wake_gate: 4/4 semantic mutations rejected")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/test.py b/tools/test.py
+index 633ccec..d4f10a5 100644
+--- a/tools/test.py
++++ b/tools/test.py
+@@ -37,7 +37,7 @@ xelp_combo_clock_guard display13_tc_preparation display13_alt_boot display13_tc_
+ display13_retirement display13_trial_retirement display13_port_wait display13_agdc
+ display13_boot_handoff display13_clock_runtime display13_training_frontend framebuffer_donor_runtime compat_bundle_version dsi_backlight_adapter
+ dsi_restart dsi_panel dsi_command_adapter dsi_irq_live dsi_surface_adapter dsi_aperture_adapter
+-display13_shutdown display13_wake_notifications released_physical_admission released_topology
++display13_shutdown display13_wake_notifications display13_wake_gate released_physical_admission released_topology
+ accelerator_resources display13_power_dispatch tgl_recovery test_runner_contract
+ """.split()
+ FAMILIES = {'BigSur':'bigsur', 'Monterey':'monterey', 'Ventura':'ventura',
+-- 
+2.54.0 (Apple Git-157)
+

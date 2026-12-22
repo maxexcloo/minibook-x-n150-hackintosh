@@ -1,0 +1,127 @@
+From 170e606860e9a63e74d87050d4ddebdf21cf3bfd Mon Sep 17 00:00:00 2001
+From: Max Schaefer
+Date: Tue, 22 Dec 2026 11:59:52 +1100
+Subject: [PATCH 2/3] Add xelp-dsi-refresh property for MIPI DSI refresh rates
+
+Retime any DSI panel to a requested 40-120 Hz using its firmware blanking, and document -wex-dsi-adopt and the MiniBook X N150.
+---
+ README.md                            |  6 ++++--
+ README_ja.md                         |  6 ++++--
+ WhateverXe/kern_dsi_adapter_boot.inc | 14 +++++++++++---
+ tests/dsi_boot_adapter.py            | 10 +++++++++-
+ 4 files changed, 28 insertions(+), 8 deletions(-)
+
+diff --git a/README.md b/README.md
+index 8358c08..46f08a3 100644
+--- a/README.md
++++ b/README.md
+@@ -83,6 +83,8 @@ These settings are unnecessary at 96MB and do not increase firmware-allocated me
+ 
+ - On a Tiger Lake machine with no internal eDP panel connected, add `-wex-no-edp` to skip polling the absent panel during startup. Use this only when the internal panel is physically absent or disconnected. External DP/HDMI outputs remain available.
+ - On a Tiger Lake laptop whose internal eDP panel goes dark as macOS takes over from the boot screen, try `-wex-tgl-edp-keep`. It can keep the working firmware display mode at startup, including its lower color depth. Remove the argument to let macOS select the depth normally.
++- On a MIPI DSI laptop, add `-wex-dsi-adopt` so WhateverXe takes over the internal panel that firmware lit.
++- To run a MIPI DSI panel at another refresh rate, set the iGPU property `xelp-dsi-refresh` (Data, Hz as a 32-bit little-endian value, such as `5A000000` for 90 Hz). Accepted values are 40–120 Hz; use only a rate the panel supports.
+ - Add `SSDT-PNLF` for internal-display brightness control.
+ - GPU selection is automatic; a `device-id` override is normally unnecessary.
+ - Alder Lake-N / Twin Lake and Alder Lake-H/P/U / Raptor Lake-H/P/U select tiling automatically. Do not use `-yTileDisable`; `AAPL,GfxYTile` is unnecessary.
+@@ -96,13 +98,13 @@ The common regression checks cover Metal, OpenGL, OpenCL, hardware H.264 encode/
+ | Tiger Lake mini PCs | Big Sur–Tahoe: 80 EU, two 1080p60 displays, display off/on, Safari video and Widevine |
+ | Tiger Lake laptops | Big Sur–Tahoe: 48 EU, internal eDP and brightness, HDMI/USB-C, up to three displays and display off/on |
+ | Alder Lake-N mini PCs | Big Sur–Tahoe: 16/24 EU, two 1080p60 HDMI displays and display off/on |
+-| Alder Lake-N / Twin Lake laptops | MicroPC 2 and MiniBook X N100 on Big Sur/Tahoe: MIPI DSI, brightness, rotation, display off/on and HDMI/USB-C coexistence. MicroPC 2: HiDPI and up to three displays; MiniBook X N100: optional 60 Hz |
++| Alder Lake-N / Twin Lake laptops | MicroPC 2 and MiniBook X N100 on Big Sur/Tahoe: MIPI DSI, brightness, rotation, display off/on and HDMI/USB-C coexistence. MicroPC 2: HiDPI and up to three displays; MiniBook X N100: optional 60 Hz. MiniBook X N150 on Tahoe: MIPI DSI, rotation and 90 Hz |
+ | Raptor Lake-U laptop | MiniBook X U300 on Big Sur/Tahoe: internal MIPI DSI, brightness, rotation, HiDPI and up to two USB-C displays. Internal panel: 50 Hz; optional 60 Hz also tested on Big Sur |
+ | Alder Lake-H | Big Sur–Tahoe: 96 EU, three displays using HDMI and a DP-to-HDMI adapter. Single-channel `4626` graphics acceleration checked on Big Sur |
+ | Alder Lake-P laptop | ThinkPad X13 Gen 3 on Sequoia/Tahoe: internal eDP (1920×1200), brightness, display off/on and up to three displays using HDMI and USB-C. On Tahoe, we also tested starting up with the lid closed on HDMI or USB-C and opening the lid to use the internal display |
+ | Alder Lake-S | Big Sur–Tahoe: UHD 770, HDMI/DP/USB-C and up to three displays; Safari video, with Widevine checked on Big Sur/Tahoe |
+ 
+-MIPI DSI support is **experimental**, limited to the tested GPD MicroPC 2 and CHUWI MiniBook X N100/U300 panels. Do not expect it to work on other devices.
++MIPI DSI support is **experimental**, limited to the tested GPD MicroPC 2 and CHUWI MiniBook X N100/N150/U300 panels. Do not expect it to work on other devices.
+ 
+ System sleep/wake support is **experimental**. Tested configurations are MiniBook X N100/U300 (MIPI DSI) on Big Sur and Tahoe with model-specific ACPI settings, using the internal display alone or up to two external displays. Other models, OS versions and prolonged DarkWake cycles remain unverified.
+ 
+diff --git a/README_ja.md b/README_ja.md
+index 366329b..7ae6060 100644
+--- a/README_ja.md
++++ b/README_ja.md
+@@ -83,6 +83,8 @@ BIOS/UEFIで設定できる場合は、**DVMT Pre-Allocatedを96MB**にします
+ 
+ - 内蔵eDPパネルが接続されていないTiger Lake機では、`-wex-no-edp` を追加すると起動時の不在パネルへの応答待ちを省略できます。内蔵パネルが物理的にない、または切断されている場合だけ使います。外部DP/HDMI出力は引き続き利用できます。
+ - Tiger LakeのノートPCで、起動画面からmacOSに切り替わるときに内蔵eDP画面が消える場合は、`-wex-tgl-edp-keep` を試せます。起動時にファームウェアの表示モードを引き継ぐため、色深度が低いままになることがあります。引数を外すと通常どおりmacOSが色深度を選びます。
++- MIPI DSIのノートPCでは、`-wex-dsi-adopt` を追加するとファームウェアが点灯した内蔵パネルをWhateverXeが引き継ぎます。
++- MIPI DSIパネルのリフレッシュレートを変えるには、iGPUプロパティ`xelp-dsi-refresh`（Data、Hzを32ビットのリトルエンディアン値で指定。90 Hzなら`5A000000`）を設定します。指定できるのは40〜120 Hzで、パネルが対応するレートだけを使ってください。
+ - 内蔵画面の輝度調整には`SSDT-PNLF`を追加します。
+ - GPUは自動選択するため、通常は`device-id`上書きは不要です。
+ - Alder Lake-N / Twin LakeとAlder Lake-H/P/U / Raptor Lake-H/P/Uではタイル形式を自動選択します。`-yTileDisable`は使わないでください。`AAPL,GfxYTile`は不要です。
+@@ -96,13 +98,13 @@ BIOS/UEFIで設定できる場合は、**DVMT Pre-Allocatedを96MB**にします
+ | Tiger LakeミニPC | Big Sur〜Tahoe：80 EU、1080p60の2画面、消灯復帰、Safari動画・Widevine |
+ | Tiger Lakeラップトップ | Big Sur〜Tahoe：48 EU、内蔵eDPと輝度調整、HDMI/USB-C、最大3画面・消灯復帰 |
+ | Alder Lake-NミニPC | Big Sur〜Tahoe：16/24 EU、1080p60のHDMI 2画面・消灯復帰 |
+-| Alder Lake-N / Twin Lakeラップトップ | Big Sur・Tahoe：MicroPC 2・MiniBook X N100のMIPI DSI・輝度・回転・消灯復帰・HDMI/USB-C共存。MicroPC 2はHiDPI・最大3画面、MiniBook X N100は任意設定の60 Hzも確認 |
++| Alder Lake-N / Twin Lakeラップトップ | Big Sur・Tahoe：MicroPC 2・MiniBook X N100のMIPI DSI・輝度・回転・消灯復帰・HDMI/USB-C共存。MicroPC 2はHiDPI・最大3画面、MiniBook X N100は任意設定の60 Hzも確認。MiniBook X N150はTahoeでMIPI DSI・回転・90 Hzを確認 |
+ | Raptor Lake-Uラップトップ | Big Sur・Tahoe：MiniBook X U300の内蔵MIPI DSI・輝度・回転・HiDPI・USB-C外部2画面。内蔵は50 Hz、Big Surでは任意設定の60 Hzも確認 |
+ | Alder Lake-H | Big Sur〜Tahoe：96 EU、HDMIとDP→HDMI変換器による3画面。シングルチャネル構成の`4626`でもBig Surの加速を確認 |
+ | Alder Lake-Pラップトップ | Sequoia・Tahoe：ThinkPad X13 Gen 3の内蔵eDP（1920×1200）・輝度調整・消灯復帰・HDMI/USB-C併用で最大3画面。TahoeではHDMIまたはUSB-Cでの閉蓋起動と開蓋時の内蔵画面の点灯も確認 |
+ | Alder Lake-S | Big Sur〜Tahoe：UHD 770、HDMI/DP/USB-C、最大3画面、Safari動画。WidevineはBig Sur/Tahoeで確認 |
+ 
+-MIPI DSI対応は**試験的**で、検証したGPD MicroPC 2・CHUWI MiniBook X N100/U300の内蔵パネルに限ります。他の機器での動作を期待しないでください。
++MIPI DSI対応は**試験的**で、検証したGPD MicroPC 2・CHUWI MiniBook X N100/N150/U300の内蔵パネルに限ります。他の機器での動作を期待しないでください。
+ 
+ システム全体のスリープ／復帰対応は**試験的**です。実機確認済みの構成は、機種別ACPI設定を使用したMiniBook X N100/U300（MIPI DSI）のBig Sur・Tahoeで、内蔵単独と外部2画面までです。他機種・他OSと長時間のDarkWake反復は未検証です。
+ 
+diff --git a/WhateverXe/kern_dsi_adapter_boot.inc b/WhateverXe/kern_dsi_adapter_boot.inc
+index ab31d0c..eceecea 100644
+--- a/WhateverXe/kern_dsi_adapter_boot.inc
++++ b/WhateverXe/kern_dsi_adapter_boot.inc
+@@ -10,9 +10,17 @@ bool XE::prepareDSIFirmware(IOService *provider) {
+     if(!copy)return false;
+     auto parsed=XELP::DSI::parseProfile({static_cast<const uint8_t *>(copy->getBytesNoCopy()),copy->getLength()},true);
+     if(!parsed.valid()){copy->release();return false;}
+-    // Explicit override for the captured MiniBook X panel tables. Hash the
+-    // declared VBT supplied by the provider, without Linux debugfs padding.
+-    if(checkKernelArgument("-wex-dsi-60hz")) {
++    // Optional GPU property xelp-dsi-refresh: a refresh rate in Hz (40-120)
++    // applied to the firmware blanking of any DSI panel.
++    auto rate=OSDynamicCast(OSData,provider->getProperty("xelp-dsi-refresh"));
++    uint32_t hz=0;
++    if(rate && rate->getLength()==sizeof(hz))memcpy(&hz,rate->getBytesNoCopy(),sizeof(hz));
++    if(hz>=40 && hz<=120) {
++        const auto clock=uint64_t(parsed.mode.htotal())*parsed.mode.vtotal()*hz;
++        dsi60HzClockKHz=static_cast<uint32_t>((clock+5000)/10000*10);
++    } else if(checkKernelArgument("-wex-dsi-60hz")) {
++        // Explicit override for the captured MiniBook X panel tables. Hash the
++        // declared VBT supplied by the provider, without Linux debugfs padding.
+         static const uint8_t u300[]={
+             0xf3,0x03,0x0f,0xec,0x11,0x17,0x81,0x7b,
+             0xf0,0x4d,0xf2,0xfa,0x32,0xa0,0x3b,0xfa,
+diff --git a/tests/dsi_boot_adapter.py b/tests/dsi_boot_adapter.py
+index d718f09..26269e1 100644
+--- a/tests/dsi_boot_adapter.py
++++ b/tests/dsi_boot_adapter.py
+@@ -44,7 +44,7 @@ struct OSData:OSObject {
+  static OSData *withBytes(const void *p,unsigned n){if(!copyOK)return nullptr;auto d=new OSData;
+   d->bytes.assign(static_cast<const uint8_t*>(p),static_cast<const uint8_t*>(p)+n);return d;}
+ };
+-struct IOService {OSObject *property=nullptr;OSObject *getProperty(const char *){return property;}
++struct IOService {OSObject *property=nullptr,*refresh=nullptr;OSObject *getProperty(const char *key){return strcmp(key,"xelp-dsi-refresh")?property:refresh;}
+  void setProperty(const char *key,const void *p,unsigned bytes){
+   if(!strcmp(key,"WEXDSIBootAudit")){assert(bytes==sizeof(lastAudit));memcpy(&lastAudit,p,bytes);++audits;}
+  };};
+@@ -109,6 +109,14 @@ int main(int argc,char **argv){
+  copyOK=false;assert(!xe.prepareDSIFirmware(&provider) && !xe.dsiFirmware && alive==1);copyOK=true;
+  assert(xe.prepareDSIFirmware(&provider) && xe.dsiProfile.valid() && !xe.dsi60HzClockKHz && alive==2);
+  assert(xe.dsiFirmware!=provider.property && xe.prepareDSIFirmware(&provider) && alive==2);
++ // An explicit refresh property retimes any panel within 40-120 Hz, keeping its blanking.
++ for(uint32_t hz:{90U,39U,121U}){
++  XE r;IOService p;p.property=OSData::withBytes(bytes.data(),bytes.size());p.refresh=OSData::withBytes(&hz,sizeof(hz));
++  assert(r.prepareDSIFirmware(&p));
++  const auto expected=hz==90 ? static_cast<uint32_t>((uint64_t(r.dsiProfile.mode.htotal())*r.dsiProfile.mode.vtotal()*hz+5000)/10000*10) : 0;
++  assert(r.dsi60HzClockKHz==expected);
++  r.dsiFirmware->release();p.property->release();p.refresh->release();
++ }
+  auto start=static_cast<const uint8_t*>(xe.dsiFirmware->getBytesNoCopy());
+  for(auto span:xe.dsiProfile.sequences.sequence)if(span.data)assert(span.data>=start && span.data+span.size<=start+bytes.size());
+  auto source=static_cast<OSData*>(provider.property);source->bytes[0]^=1;
+-- 
+2.54.0 (Apple Git-157)
+
