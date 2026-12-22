@@ -1,23 +1,37 @@
-From ce7eb9669205e9845c062332a1399dbd5c3ce7f0 Mon Sep 17 00:00:00 2001
+From 0cd292affb115ff6ff2cdb978b7c31ab9394f4ce Mon Sep 17 00:00:00 2001
 From: Max Schaefer
-Date: Tue, 22 Dec 2026 15:22:22 +1100
+Date: Tue, 22 Dec 2026 17:04:15 +1100
 Subject: [PATCH] Run on macOS Tahoe without IOGraphics or a GPIO interrupt
 
-- Find the framebuffer by registry lookup instead of linking IOGraphicsFamily, which OpenCore-injected kexts cannot link on Tahoe.
-- Use IOKit/hid headers from MacKernelSDK.
-- Fall back to 10 ms polling when no interrupt source is available (VoodooI2C -vi2c-force-polling).
-- Reserve space after the IOHIDEventService base so its larger macOS 26 layout cannot overwrite driver fields.
 ---
- .../VoodooI2CGoodixEventDriver.cpp            | 32 ++++++----------
- .../VoodooI2CGoodixEventDriver.hpp            | 15 +++++---
+ .../VoodooI2CGoodixEventDriver.cpp            | 36 +++++++-----------
+ .../VoodooI2CGoodixEventDriver.hpp            | 12 +++---
  .../VoodooI2CGoodixTouchDriver.cpp            | 37 +++++++++++++++----
  .../VoodooI2CGoodixTouchDriver.hpp            |  3 ++
- 4 files changed, 54 insertions(+), 33 deletions(-)
+ 4 files changed, 53 insertions(+), 35 deletions(-)
 
 diff --git a/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.cpp b/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.cpp
-index 48d10fa..ec6f8e1 100644
+index 48d10fa..c7fc496 100644
 --- a/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.cpp
 +++ b/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.cpp
+@@ -101,7 +101,7 @@ void VoodooI2CGoodixEventDriver::fingerLift() {
+         transducer->tip_switch.update(0, timestamp);
+     }
+ 
+-    VoodooI2CMultitouchEvent event;
++    VoodooI2CMultitouchEvent event {};
+     event.contact_count = 0;
+     event.transducers = transducers;
+     if (multitouch_interface) {
+@@ -335,7 +335,7 @@ void VoodooI2CGoodixEventDriver::handleMultitouchInteraction(struct Touch touche
+         transducer->tip_switch.update(1, timestamp);
+     }
+ 
+-    VoodooI2CMultitouchEvent event;
++    VoodooI2CMultitouchEvent event {};
+     event.contact_count = numTouches;
+     event.transducers = transducers;
+     if (multitouch_interface) {
 @@ -353,7 +353,8 @@ void VoodooI2CGoodixEventDriver::reportTouches(struct Touch touches[], int numTo
  
      if (activeFramebuffer) {
@@ -72,7 +86,7 @@ index 48d10fa..ec6f8e1 100644
  }
  
 diff --git a/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.hpp b/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.hpp
-index 2908bb1..02577e8 100644
+index 2908bb1..26d28bc 100644
 --- a/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.hpp
 +++ b/VoodooI2CGoodix/VoodooI2CGoodixEventDriver.hpp
 @@ -21,11 +21,13 @@
@@ -92,17 +106,7 @@ index 2908bb1..02577e8 100644
  
  #include "../../../Multitouch Support/VoodooI2CDigitiserStylus.hpp"
  #include "../../../Multitouch Support/VoodooI2CMultitouchInterface.hpp"
-@@ -64,6 +66,9 @@ struct Touch {
- class EXPORT VoodooI2CGoodixEventDriver : public IOHIDEventService {
-   OSDeclareDefaultStructors(VoodooI2CGoodixEventDriver);
- 
-+    // macOS 26 IOHIDEventService is larger than the SDK header; keep our ivars clear of its tail.
-+    UInt8 reservedBaseGrowth[0x200];
-+
-  public:
-     /* Called during the start routine to set up the HID Event Driver
-      * @provider The <IOHIDInterface> object which we have matched against.
-@@ -176,7 +181,7 @@ class EXPORT VoodooI2CGoodixEventDriver : public IOHIDEventService {
+@@ -176,7 +178,7 @@ class EXPORT VoodooI2CGoodixEventDriver : public IOHIDEventService {
  
      /* Get the active framebuffer
       */
@@ -111,7 +115,7 @@ index 2908bb1..02577e8 100644
  
      /* Rotate coordinates to match current framebuffer's rotation
       *
-@@ -212,7 +217,7 @@ private:
+@@ -212,7 +214,7 @@ private:
      IOWorkLoop *work_loop;
      IOTimerEventSource *liftTimerSource;
      IOTimerEventSource *clickTimerSource;

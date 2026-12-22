@@ -1,0 +1,31 @@
+From ae14f702b1b11e8203c1348bf1b23d4cf3bb46d1 Mon Sep 17 00:00:00 2001
+From: Max Schaefer
+Date: Tue, 22 Dec 2026 16:21:12 +1100
+Subject: [PATCH 4/5] Retry the workloop gate when resuming a DSI panel
+
+resumeDSIPath tried the controller workloop gate once. Wake work often holds it briefly, so the resume returned NotReady; IOFramebuffer never retries 'pwrs' 2 and WindowServer blocked until the userspace watchdog panicked. Use the bounded Display13Wake::acquireGate retry from #252.
+---
+ WhateverXe/kern_dsi_adapter_lifecycle.inc | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/WhateverXe/kern_dsi_adapter_lifecycle.inc b/WhateverXe/kern_dsi_adapter_lifecycle.inc
+index 522fa0f..c8486a3 100644
+--- a/WhateverXe/kern_dsi_adapter_lifecycle.inc
++++ b/WhateverXe/kern_dsi_adapter_lifecycle.inc
+@@ -715,8 +715,11 @@ bool XE::resumeDSIPath(IOService *controller,IOService *fb,OSObject *path) {
+     IORecursiveLockLock(mutex);IOLockLock(c.lock);
+     auto loop=controller==c.controller ? c.workLoop : nullptr;if(loop)loop->retain();IOLockUnlock(c.lock);
+     const bool boundLoop=loop && Display13FBMemory::field<IOWorkLoop *>(controller,0xE00)==loop;
+-    const bool inGate=boundLoop && reinterpret_cast<bool (*)(const IOWorkLoop *)>(adlnWorkLoopInGate)(loop);
+-    const bool acquired=boundLoop && !inGate && reinterpret_cast<bool (*)(IOWorkLoop *)>(adlnWorkLoopTryClose)(loop);
++    // Wake work briefly holds the controller workloop; a single try fails on overlap
++    // and IOFramebuffer never retries 'pwrs' 2 (b00t0x/WhateverXe#252).
++    Display13WakeGateOps gateOps {loop,adlnWorkLoopInGate,adlnWorkLoopTryClose};
++    const auto gate=boundLoop ? Display13Wake::acquireGate(gateOps) : Display13Wake::GateResult {};
++    const bool inGate=gate.inGate,acquired=gate.acquired;
+     if(!inGate && !acquired){if(loop)loop->release();IORecursiveLockUnlock(mutex);return false;}
+     IORecursiveLockLock(clock.lock);IOLockLock(c.lock);
+     const auto bindingOwned=[&]() {
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,7 +1,7 @@
 From 491604d980374e8305365c05debf7b1dfab2e450 Mon Sep 17 00:00:00 2001
 From: mou7s
 Date: Sat, 5 Dec 2026 17:15:52 +0800
-Subject: [PATCH 3/3] Fix Display13 sleep/wake workLoop gate contention and
+Subject: [PATCH 3/5] Fix Display13 sleep/wake workLoop gate contention and
  lock ordering
 
 Port and harden the Display13 sleep/wake gate retry and BAR0 settle fix

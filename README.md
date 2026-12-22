@@ -8,13 +8,14 @@ running macOS Tahoe 26.7.3 with SMBIOS `MacBookPro16,2`.
 | Feature | State |
 | --- | --- |
 | Graphics | Metal acceleration via [WhateverXe](https://github.com/b00t0x/WhateverXe) |
-| Display | 1920×1200 at 90 Hz, rotated in OpenCore and macOS, brightness |
-| Touchscreen | Goodix `GDIX1002`, patched VoodooI2CGoodix |
-| Keyboard & Touchpad | VoodooPS2 |
+| Display | 1920×1200 at 90 Hz, rotated in OpenCore and macOS, brightness slider and keys |
+| Touchscreen | Goodix `GDIX1002` via VoodooI2C and patched VoodooI2CGoodix (GPIO interrupts) |
+| Keyboard | VoodooPS2 |
+| Touchpad | VoodooI2CHID (GPIO interrupts) |
 | Wi-Fi | Native Wi-Fi menu, AirDrop and Continuity via [ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm) (AX101) |
 | Bluetooth | IntelBluetoothFirmware with BTLEAdvFixup |
 | Audio | Speakers and microphone via [SimpleHDA](https://github.com/laobamac/SimpleHDA) generic backend (`-shdavd`) |
-| Sleep | Not working: WindowServer hangs after wake on the DSI panel; keep sleep disabled |
+| Sleep | Working, including lid sleep; the panel briefly flashes green on wake |
 
 ## Usage
 
@@ -26,7 +27,10 @@ running macOS Tahoe 26.7.3 with SMBIOS `MacBookPro16,2`.
    `Disabled` and boot with F7.
 3. Install the [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics)
    package once macOS boots.
-4. Disable sleep: `sudo pmset -a sleep 0 disablesleep 1`.
+4. Optional, for a smoother interface on this GPU:
+   `defaults write com.apple.universalaccess reduceTransparency -bool true` and
+   `defaults write com.apple.universalaccess reduceMotion -bool true`, then log
+   out and back in.
 
 ### Display Settings
 
@@ -34,18 +38,26 @@ running macOS Tahoe 26.7.3 with SMBIOS `MacBookPro16,2`.
 - iGPU property `xelp-dsi-refresh` sets the refresh rate (`5A000000` = 90 Hz,
   the panel maximum). Remove it for the firmware default.
 - Choose **Rotation** in System Settings → Displays; it persists.
+- `-wex-dsi-power-test` enables the DSI sleep/wake path; without it wake hangs.
+- `SSDT-BRTKEYS` with the `_Q05`/`_Q06` renames sends the EC brightness keys to
+  VoodooPS2.
 
 ## Patches
 
 The custom kexts are built from these patches:
 
 - `patches/WhateverXe`: WhateverXe 0.9.0 with the Rotation menu for DSI panels,
-  `xelp-dsi-refresh`, and the Display13 wake-gate fix from
-  [#252](https://github.com/b00t0x/WhateverXe/issues/252). Source:
+  `xelp-dsi-refresh`, the Display13 wake-gate fix from
+  [#252](https://github.com/b00t0x/WhateverXe/issues/252), a retried gate on DSI
+  resume, and the panel left lit across restart (powering it off garbles the
+  next boot, as in Linux commit `18846627ef12`). Source:
   https://github.com/maxexcloo/WhateverXe/tree/local-n150
 - `patches/VoodooI2CGoodix`: VoodooI2CGoodix on Tahoe without IOGraphics, with a
-  polling fallback for `-vi2c-force-polling` and room for the larger macOS 26
-  `IOHIDEventService`.
+  polling fallback when no interrupt is available.
+- VoodooI2C, VoodooI2CHID and VoodooI2CGoodix are built together from
+  [VoodooI2C](https://github.com/VoodooI2C/VoodooI2C) master `2134ba8`; mixing
+  the 2.9.1 release with a satellite built from other headers passes touch
+  events with the wrong layout and panics.
 
 Upstream submission: https://github.com/b00t0x/WhateverXe/issues/371
 
