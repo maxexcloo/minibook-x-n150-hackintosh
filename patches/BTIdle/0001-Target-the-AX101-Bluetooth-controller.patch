@@ -1,0 +1,11 @@
+--- a/macos/btidle/BTIdle.cpp
++++ b/macos/btidle/BTIdle.cpp
+@@ -26,7 +26,7 @@
+ #include <sys/sysctl.h>
+ #include <pexpert/pexpert.h>
+ 
+-static constexpr uint16_t kVendor = 0x8087, kProduct = 0x0033;
++static constexpr uint16_t kVendor = 0x8087, kProduct = 0x0026;
+ static int gIdleMs = 100;   // Apple recommends 50 ms or more for IN endpoints
+ 
+ class BTIdle : public IOService {

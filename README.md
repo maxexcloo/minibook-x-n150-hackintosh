@@ -13,7 +13,7 @@ running macOS Tahoe 26.7.3 with SMBIOS `MacBookPro16,2`.
 | Keyboard | VoodooPS2 |
 | Touchpad | VoodooI2CHID (GPIO interrupts) |
 | Wi-Fi | Native Wi-Fi menu, AirDrop and Continuity via [ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm) (AX101) |
-| Bluetooth | IntelBluetoothFirmware with BTLEAdvFixup |
+| Bluetooth | IntelBluetoothFirmware with BTLEAdvFixup; idle-suspends via BTIdle |
 | Audio | Speakers and microphone via [SimpleHDA](https://github.com/laobamac/SimpleHDA) generic backend (`-shdavd`) |
 | Sleep | Working, including lid sleep; the panel briefly flashes green on wake |
 
@@ -61,6 +61,14 @@ The custom kexts are built from these patches:
   [VoodooI2C](https://github.com/VoodooI2C/VoodooI2C) master `2134ba8`; mixing
   the 2.9.1 release with a satellite built from other headers passes touch
   events with the wrong layout and panics.
+
+- `patches/BTIdle`: [BTIdle](https://github.com/keenerdavid18/hackintosh-power-tools/tree/main/macos/btidle)
+  retargeted to the AX101 Bluetooth controller (`8087:0026`). With it, and with
+  the IntelBluetoothFirmware "on" power state patched to require only
+  `kIOPMLowPower` (the binary edit its README describes), the controller
+  idle-suspends and the package reaches C6 with Bluetooth on: about 2.6 W idle
+  instead of 3.15 W
+  ([IntelBluetoothFirmware#516](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/issues/516)).
 
 Upstream submission: https://github.com/b00t0x/WhateverXe/issues/371
 
