@@ -21,8 +21,9 @@ running macOS Tahoe 26.7.3 with SMBIOS `MacBookPro16,2`.
 1. Generate a `MacBookPro16,2` serial, MLB and UUID with
    [GenSMBIOS](https://github.com/corpnewt/GenSMBIOS), and set `ROM` to the
    Wi-Fi MAC address. They are blank in `PlatformInfo > Generic`.
-2. Copy `EFI` to a FAT32 USB stick or the internal EFI partition and boot it with
-   F7.
+2. Copy `EFI` to the internal EFI partition; `LauncherOption` `Full` registers
+   OpenCore as the first firmware boot entry. For a USB stick, set it to
+   `Disabled` and boot with F7.
 3. Install the [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics)
    package once macOS boots.
 4. Disable sleep: `sudo pmset -a sleep 0 disablesleep 1`.
