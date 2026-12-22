@@ -40,6 +40,8 @@ running macOS Tahoe 26.7.3 with SMBIOS `MacBookPro16,2`.
   the panel maximum). Remove it for the firmware default.
 - Choose **Rotation** in System Settings → Displays; it persists.
 - `-wex-dsi-power-test` enables the DSI sleep/wake path; without it wake hangs.
+- `cstates=0x1ff` enables the deeper XCPM idle states: cores reach C7 and the
+  package C2/C3 (C6 with Bluetooth off). Without it package residency is 0%.
 - `SSDT-BRTKEYS` with the `_Q05`/`_Q06` renames sends the EC brightness keys to
   VoodooPS2.
 
