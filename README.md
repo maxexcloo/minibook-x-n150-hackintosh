@@ -44,6 +44,10 @@ running macOS Tahoe 26.7.3 with SMBIOS `MacBookPro16,2`.
   package C2/C3 (C6 with Bluetooth off). Without it package residency is 0%.
 - `SSDT-BRTKEYS` with the `_Q05`/`_Q06` renames sends the EC brightness keys to
   VoodooPS2.
+- `SSDT-LID` with the `_LID` rename reads the lid bit directly; the stock
+  method fails in macOS's ACPI interpreter, so closing the lid did nothing.
+- `SSDT-GPRW` with the `GPRW` rename drops wake on GPE 0x6D, which woke the
+  machine seconds after it slept (not yet confirmed over a long sleep).
 
 ## Patches
 
