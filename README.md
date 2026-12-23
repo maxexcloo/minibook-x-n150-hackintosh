@@ -26,6 +26,7 @@ running macOS Tahoe 26.7.3 with SMBIOS `MacBookPro16,2`.
    OpenCore as the first firmware boot entry. For a USB stick, set it to
    `Disabled` and boot with F7.
    The boot picker is hidden; hold Option or Esc at power-on to show it.
+   It also lists macOS installer USB drives (`ScanPolicy` allows USB and HFS+).
 3. Install the [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics)
    package once macOS boots.
 4. Optional, for a smoother interface on this GPU:
