@@ -5,17 +5,17 @@ running macOS Tahoe 26.7.3 with SMBIOS `MacBookPro16,2`.
 
 ## Status
 
-| Feature | State |
-| --- | --- |
-| Graphics | Metal acceleration via [WhateverXe](https://github.com/b00t0x/WhateverXe) |
-| Display | 1920×1200 at 90 Hz, rotated in OpenCore and macOS, brightness slider and keys |
-| Touchscreen | Goodix `GDIX1002` via VoodooI2C and patched VoodooI2CGoodix (GPIO interrupts) |
-| Keyboard | VoodooPS2 |
-| Touchpad | VoodooI2CHID (GPIO interrupts) |
-| Wi-Fi | Native Wi-Fi menu, AirDrop and Continuity via [ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm) (AX101) |
-| Bluetooth | IntelBluetoothFirmware with BTLEAdvFixup; idle-suspends via BTIdle |
-| Audio | Speakers and microphone via [SimpleHDA](https://github.com/laobamac/SimpleHDA) generic backend (`-shdavd`) |
-| Sleep | Working, including lid sleep; the panel briefly flashes green on wake |
+| Feature     | State                                                                                                                   |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Graphics    | Metal acceleration via [WhateverXe](https://github.com/b00t0x/WhateverXe)                                               |
+| Display     | 1920×1200 at 90 Hz, rotated in OpenCore and macOS, brightness slider and keys                                           |
+| Touchscreen | Goodix `GDIX1002` via VoodooI2C and patched VoodooI2CGoodix (GPIO interrupts)                                           |
+| Keyboard    | VoodooPS2                                                                                                               |
+| Touchpad    | VoodooI2CHID (GPIO interrupts)                                                                                          |
+| Wi-Fi       | Native Wi-Fi menu, AirDrop and Continuity via [ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm) (AX101) |
+| Bluetooth   | IntelBluetoothFirmware with BTLEAdvFixup; idle-suspends via BTIdle                                                      |
+| Audio       | Speakers and microphone via [SimpleHDA](https://github.com/laobamac/SimpleHDA) generic backend (`-shdavd`)              |
+| Sleep       | Working, including lid sleep; the panel briefly flashes green on wake                                                   |
 
 ## Usage
 
@@ -34,7 +34,7 @@ running macOS Tahoe 26.7.3 with SMBIOS `MacBookPro16,2`.
    `defaults write com.apple.universalaccess reduceMotion -bool true`, then log
    out and back in.
 
-### Display Settings
+### Display, Power & ACPI
 
 - `-wex-dsi-adopt` lets WhateverXe take over the MIPI DSI panel lit by firmware.
 - iGPU property `xelp-dsi-refresh` sets the refresh rate (`5A000000` = 90 Hz,
@@ -66,7 +66,6 @@ The custom kexts are built from these patches:
   [VoodooI2C](https://github.com/VoodooI2C/VoodooI2C) master `2134ba8`; mixing
   the 2.9.1 release with a satellite built from other headers passes touch
   events with the wrong layout and panics.
-
 - `patches/BTIdle`: [BTIdle](https://github.com/keenerdavid18/hackintosh-power-tools/tree/main/macos/btidle)
   retargeted to the AX101 Bluetooth controller (`8087:0026`). With it, and with
   the IntelBluetoothFirmware "on" power state patched to require only
