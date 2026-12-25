@@ -22,6 +22,6 @@ jobs:
       - name: Set Up Shared Tools & Tasks
         uses: maxexcloo/dotfiles/.github/actions/mise@main
         with:
-          tools: arbitre gitleaks node oxfmt python
+          tools: arbitre gitleaks node npm:renovate oxfmt python
       - name: Run Checks
         run: mise run check
